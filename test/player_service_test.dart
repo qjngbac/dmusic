@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:dmusic_app/models/song.dart';
 import 'package:dmusic_app/services/player_service.dart';
 import 'package:dmusic_app/services/playback_cache_service.dart';
+import 'package:dmusic_app/services/listening_stats_service.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -24,6 +25,7 @@ void main() {
   late PlayerService player;
   late MockStreamHandlerEventSink events;
   var nativePosition = 0;
+  Stopwatch? listeningClock;
   var rejectNextResume = false;
   var rejectPreparations = false;
   var rejectRollbackAfterResume = false;
@@ -44,7 +46,7 @@ void main() {
     );
     messenger.setMockMethodCallHandler(
       const MethodChannel('com.dmusic.app/widget'),
-      (_) async => true,
+      (call) async => call.method == 'setEqualizerBands' ? false : true,
     );
     messenger.setMockMethodCallHandler(
       const MethodChannel('xyz.luan/audioplayers.global'),
@@ -98,7 +100,9 @@ void main() {
           events.success({'event': 'audio.onPrepared', 'value': true});
           events.success({'event': 'audio.onDuration', 'value': 180000});
         }
-        if (call.method == 'getCurrentPosition') return nativePosition;
+        if (call.method == 'getCurrentPosition') {
+          return listeningClock?.elapsedMilliseconds ?? nativePosition;
+        }
         if (call.method == 'getDuration') return 180000;
         if (call.method == 'resume' && rejectNextResume) {
           rejectNextResume = false;
@@ -120,6 +124,7 @@ void main() {
     await player.stop();
     player.clearPlaylist();
     nativePosition = 0;
+    listeningClock = null;
     rejectNextResume = false;
     rejectPreparations = false;
     rejectRollbackAfterResume = false;
@@ -219,6 +224,120 @@ void main() {
       '本地扫描::same-id',
     ]);
     expect(player.currentIndex, 1);
+  });
+
+  test('native progress records actual local playback in the listening report', () async {
+    final stats = ListeningStatsService.instance;
+    await stats.clear();
+    addTearDown(stats.clear);
+    final song = (await local('listening-preview', '本地', 10)).copyWith(
+      album: '测试专辑',
+      audioUrlQuality: '320k',
+    );
+    await player.playSong(song);
+    listeningClock = Stopwatch()..start();
+    await Future<void>.delayed(const Duration(milliseconds: 1800));
+    await player.pause();
+    listeningClock = null;
+    await player.flushListeningStats();
+
+    final report = await stats.report(ListeningPeriod.today);
+    expect(report.songs.single.label, 'listening-preview');
+    expect(report.listenedMs, inInclusiveRange(650, 2000));
+    expect(report.plays, 0);
+    expect(report.sources.single.label, contains('本地'));
+    expect(report.qualities.single.label, contains('WAV'));
+    expect(report.albums.single.label, '测试专辑');
+    expect(report.qualityChoices.single.label, '320k');
+    expect(report.longestSessionMs, report.listenedMs);
+    expect(report.playlists, isEmpty);
+
+    await player.seek(const Duration(seconds: 9));
+    await player.flushListeningStats();
+    expect((await stats.report(ListeningPeriod.today)).listenedMs, report.listenedMs);
+
+    player.playNext();
+    await player.flushListeningStats();
+    final afterSkip = await stats.report(ListeningPeriod.today);
+    expect(afterSkip.quickSkips, 1);
+    expect(afterSkip.completedPlays, 0);
+    expect(afterSkip.singleRepeats, 0);
+  });
+
+  test('local playback without explicit audioUrlQuality omits requestedQuality', () async {
+    final stats = ListeningStatsService.instance;
+    await stats.clear();
+    addTearDown(stats.clear);
+    final song = await local('listening-local-no-req', '本地', 10);
+    await player.playSong(song);
+    listeningClock = Stopwatch()..start();
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    await player.pause();
+    listeningClock = null;
+    await player.flushListeningStats();
+
+    final report = await stats.report(ListeningPeriod.today);
+    expect(report.listenedMs, greaterThan(0));
+    expect(report.qualityChoices, isEmpty);
+  });
+
+  Song missingVersion(String id) => Song(
+    id: id,
+    name: id,
+    artist: 'artist',
+    album: '',
+    source: '本地',
+    localFilePath: '${directory.path}/missing-$id.wav',
+    lyric: '[00:00.00]test',
+  );
+
+  test('search playback tries the next group version when a link is unavailable', () async {
+    final first = missingVersion('first-version');
+    final selected = online('selected-version').copyWith(
+      source: '网易云',
+      audioUrl: null,
+      audioUrlQuality: null,
+    );
+    final nextVersion = await local('next-version', '本地', 1);
+    final nextRow = await local('next-row', '本地', 1);
+    final started = player.stateStream.firstWhere((state) => state.name == 'playing');
+    final message = player.errorStream.first;
+
+    await http.runWithClient(
+      () async {
+        player.setPlaylist(
+          [selected, nextRow],
+          searchRenditions: [[first, selected, nextVersion]],
+        );
+        await started.timeout(const Duration(seconds: 3));
+      },
+      () => MockClient((_) async => http.Response('{}', 404)),
+    );
+
+    expect(await message, contains('无法获取可播放音频直链'));
+    expect(player.currentSong?.key, nextVersion.key);
+    expect(player.playlist.map((song) => song.key), [nextVersion.key, nextRow.key]);
+    expect(player.currentIndex, 0);
+  });
+
+  test('search playback moves on only after every version failed once', () async {
+    final versions = List.generate(6, (i) => missingVersion('broken-$i'));
+    final nextRow = await local('playable-row', '本地', 1);
+    final attempted = <String>[];
+    final subscription = player.errorStream.listen(attempted.add);
+    addTearDown(subscription.cancel);
+    final started = player.stateStream.firstWhere((state) => state.name == 'playing');
+
+    player.setPlaylist(
+      [versions[2], nextRow],
+      searchRenditions: [versions],
+    );
+    await started.timeout(const Duration(seconds: 3));
+
+    expect(player.currentSong?.key, nextRow.key);
+    expect(attempted.map((message) => message.split('》').first.substring(1)), [
+      'broken-2', 'broken-3', 'broken-4', 'broken-5', 'broken-0', 'broken-1',
+    ]);
   });
 
   test('a legacy downloaded MP4 audio track plays locally without a network lookup', () async {
@@ -488,6 +607,9 @@ void main() {
   );
 
   test('user pause cancels a pending quality switch', () async {
+    final stats = ListeningStatsService.instance;
+    await stats.clear();
+    addTearDown(stats.clear);
     await http.runWithClient(
       () => player.playSong(online('pause-switch')),
       () => client(),
@@ -499,7 +621,12 @@ void main() {
       () async {
         final switching = player.switchQuality(oldSong!, '128k 标准');
         await started.future.timeout(const Duration(seconds: 5));
+        listeningClock = Stopwatch()..start();
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        await player.flushListeningStats();
+        final whileResolving = await stats.report(ListeningPeriod.allTime);
         await player.pause();
+        listeningClock = null;
         delayed.complete(
           http.Response(
             jsonEncode({
@@ -511,6 +638,8 @@ void main() {
         await expectLater(switching, throwsStateError);
         expect(player.isPlaying, false);
         expect(identical(player.currentSong, oldSong), true);
+        expect(whileResolving.listenedMs, greaterThan(400));
+        expect(whileResolving.qualityChoices.single.label, '256k');
       },
       () => MockClient((request) {
         if (request.url.path == '/kgqq/qq.php' &&

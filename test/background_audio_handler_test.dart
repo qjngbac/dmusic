@@ -264,6 +264,30 @@ void main() {
     expect(handler.playbackState.value.playing, isFalse);
   });
 
+  test('pausing during transition keeps active session ready', () async {
+    await handler.play();
+    player.isRestoredSession = true;
+    await handler.pause();
+    expect(
+      handler.playbackState.value.processingState,
+      AudioProcessingState.ready,
+    );
+    expect(handler.playbackState.value.playing, isFalse);
+    expect(active.last, isTrue);
+  });
+
+  test('stop clears active session so restored paused state returns idle', () async {
+    await handler.play();
+    player.isRestoredSession = true;
+    await handler.stop();
+    expect(
+      handler.playbackState.value.processingState,
+      AudioProcessingState.idle,
+    );
+    expect(handler.playbackState.value.playing, isFalse);
+    expect(active.last, isFalse);
+  });
+
   test(
     'task removal pauses, saves and publishes idle without clearing song',
     () async {
@@ -366,5 +390,25 @@ void main() {
     expect(player.playlists.hasListener, isFalse);
     expect(player.modes.hasListener, isFalse);
     expect(player.transitions.hasListener, isFalse);
+  });
+
+  test('getChildren(recentRootId) returns current track for media resumption', () async {
+    final player = FakePlayer();
+    final handler = DMusicAudioHandler(
+      player: player,
+      prepareForExit: () async {},
+      sessionGeneration: () => 1,
+      isCurrentSession: (_) => true,
+      setMediaSessionActive: (_) async {},
+      ensureSessionOpen: () async {},
+    );
+    addTearDown(handler.dispose);
+
+    final recent = await handler.getChildren(AudioService.recentRootId);
+    expect(recent, hasLength(1));
+    expect(recent.first.title, 'Track one');
+
+    final browsable = await handler.getChildren(AudioService.browsableRootId);
+    expect(browsable, hasLength(2));
   });
 }

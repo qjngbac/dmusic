@@ -7,11 +7,14 @@ import 'package:flutter/rendering.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:share_plus/share_plus.dart';
 import '../models/song.dart';
+import '../services/fallback_cover_service.dart';
 import '../models/lyric.dart';
 import '../models/playlist.dart';
 import '../services/player_service.dart';
+import 'player_control_sheets.dart';
 import '../services/database_service.dart';
 import 'download_sheet.dart';
+import 'song_options_sheet.dart';
 
 class PlayerBottomSheet extends StatefulWidget {
   const PlayerBottomSheet({super.key});
@@ -162,17 +165,16 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
           child: Stack(
             children: [
               // 1. 底层高斯模糊氛围微光背景
-              if (song.coverUrl.isNotEmpty)
-                Positioned.fill(
-                  child: ImageFiltered(
-                    imageFilter: ImageFilter.blur(sigmaX: 55, sigmaY: 55),
-                    child: Image.network(
-                      song.coverUrl,
-                      fit: BoxFit.cover,
-                      errorBuilder: (ctx, err, stack) => Container(color: const Color(0xFF0B0F19)),
-                    ),
+              Positioned.fill(
+                child: ImageFiltered(
+                  imageFilter: ImageFilter.blur(sigmaX: 55, sigmaY: 55),
+                  child: SongCoverImage(
+                    song: song,
+                    fit: BoxFit.cover,
+                    placeholder: Container(color: const Color(0xFF0B0F19)),
                   ),
                 ),
+              ),
               // 渐变暗化遮罩层
               Positioned.fill(
                 child: Container(
@@ -257,9 +259,9 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
             ],
           ),
           IconButton(
-            icon: const Icon(Icons.equalizer_rounded, color: Color(0xFF818CF8), size: 24),
-            onPressed: () => _showEqSheet(context),
-            tooltip: '10段均衡器 EQ',
+            icon: const Icon(Icons.more_vert_rounded, color: Colors.white70, size: 24),
+            onPressed: () => SongOptionsSheet.show(context, song),
+            tooltip: '更多操作',
           ),
         ],
       ),
@@ -348,13 +350,11 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                           child: SizedBox(
                             width: coverSize,
                             height: coverSize,
-                            child: song.coverUrl.isNotEmpty
-                                ? Image.network(
-                                    song.coverUrl,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) => _buildDefaultCover(),
-                                  )
-                                : _buildDefaultCover(),
+                            child: SongCoverImage(
+                              song: song,
+                              fit: BoxFit.cover,
+                              placeholder: _buildDefaultCover(),
+                            ),
                           ),
                         ),
                         // 黑胶中心孔
@@ -401,22 +401,78 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                 ),
               ),
 
-              // 底部轻触翻转歌词提示
+              // 底部实时单行歌词（无歌词时回退为轻触翻转提示）
               Positioned(
-                bottom: 2,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: const [
-                    Icon(Icons.touch_app_rounded, size: 14, color: Colors.white38),
-                    SizedBox(width: 4),
-                    Text('轻触翻转歌词 · 左右滑动切歌', style: TextStyle(color: Colors.white38, fontSize: 12)),
-                  ],
-                ),
+                bottom: 0,
+                left: 24,
+                right: 24,
+                child: _buildVinylLiveLyricLine(),
               ),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  /// 黑胶下方实时单行歌词（无歌词时回退为轻触翻转提示）
+  Widget _buildVinylLiveLyricLine() {
+    return StreamBuilder<List<LrcLine>>(
+      stream: _playerService.lyricsStream,
+      initialData: _playerService.currentLyrics,
+      builder: (context, lyricsSnap) {
+        final lyrics = lyricsSnap.data ?? const <LrcLine>[];
+        if (lyrics.isEmpty) {
+          return Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: const [
+              Icon(Icons.touch_app_rounded, size: 14, color: Colors.white38),
+              SizedBox(width: 4),
+              Text(
+                '轻触翻转歌词 · 左右滑动切歌',
+                style: TextStyle(color: Colors.white38, fontSize: 12),
+              ),
+            ],
+          );
+        }
+
+        return StreamBuilder<Duration>(
+          stream: _playerService.positionStream,
+          initialData: _playerService.currentPosition,
+          builder: (context, posSnap) {
+            final pos = posSnap.data ?? Duration.zero;
+            final foundIdx = LyricParser.findActiveIndex(lyrics, pos);
+            final activeIdx = foundIdx >= 0 ? foundIdx : 0;
+            final activeText = lyrics[activeIdx].text.trim();
+            final display = activeText.isNotEmpty
+                ? activeText
+                : '轻触翻转歌词 · 左右滑动切歌';
+
+            return Center(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                child: Text(
+                  display,
+                  key: ValueKey('vinyl_lyric_${activeIdx}_$display'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: activeText.isNotEmpty
+                        ? const Color(0xFFC7D2FE)
+                        : Colors.white38,
+                    fontSize: 13,
+                    fontWeight: activeText.isNotEmpty
+                        ? FontWeight.w500
+                        : FontWeight.normal,
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -635,15 +691,50 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
               builder: (context, lrcSnap) {
                 final lyrics = lrcSnap.data ?? [];
                 if (lyrics.isEmpty) {
-                  return Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: const [
-                        CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF818CF8)),
-                        SizedBox(height: 12),
-                        Text('歌词加载中 / 纯音乐暂无歌词', style: TextStyle(color: Colors.white54, fontSize: 13)),
-                      ],
-                    ),
+                  return StreamBuilder<bool>(
+                    stream: _playerService.lyricsLoadingStream,
+                    initialData: _playerService.isLoadingLyrics,
+                    builder: (context, loadingSnap) {
+                      final isLoading = loadingSnap.data ?? false;
+                      if (isLoading) {
+                        return const Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF818CF8)),
+                              SizedBox(height: 12),
+                              Text('正在加载歌词...', style: TextStyle(color: Colors.white54, fontSize: 13)),
+                            ],
+                          ),
+                        );
+                      }
+                      return Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.lyrics_outlined, color: Colors.white38, size: 32),
+                            const SizedBox(height: 10),
+                            const Text('暂无歌词', style: TextStyle(color: Colors.white54, fontSize: 14)),
+                            const SizedBox(height: 12),
+                            TextButton.icon(
+                              onPressed: () => _playerService.reloadCurrentLyrics(),
+                              icon: const Icon(Icons.refresh_rounded, size: 16, color: Color(0xFF818CF8)),
+                              label: const Text(
+                                '重新加载歌词',
+                                style: TextStyle(color: Color(0xFF818CF8), fontSize: 13),
+                              ),
+                              style: TextButton.styleFrom(
+                                backgroundColor: const Color(0xFF818CF8).withValues(alpha: 0.14),
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   );
                 }
 
@@ -708,7 +799,9 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                                             textAlign: TextAlign.center,
                                             style: TextStyle(
                                               color: isActive ? const Color(0xFF818CF8) : Colors.white.withValues(alpha: 0.45),
-                                              fontSize: isActive ? 18.5 : 14.5,
+                                              fontSize: isActive
+                                                  ? DatabaseService().appSettings.lyricActiveFontSize
+                                                  : DatabaseService().appSettings.lyricInactiveFontSize,
                                               fontWeight: isActive ? FontWeight.bold : FontWeight.normal,
                                               shadows: isActive
                                                   ? [
@@ -728,7 +821,9 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                                                 textAlign: TextAlign.center,
                                                 style: TextStyle(
                                                   color: isActive ? const Color(0xFFC7D2FE) : Colors.white30,
-                                                  fontSize: isActive ? 13.5 : 12,
+                                                  fontSize: isActive
+                                                      ? DatabaseService().appSettings.lyricTranslationActiveFontSize
+                                                      : DatabaseService().appSettings.lyricTranslationInactiveFontSize,
                                                 ),
                                               ),
                                             ),
@@ -1288,7 +1383,7 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  '${_playerService.playbackRate}x',
+                  '${_playerService.playbackRate.toStringAsFixed(1)}x',
                   style: TextStyle(
                     color: _playerService.playbackRate != 1.0 ? const Color(0xFF818CF8) : Colors.white60,
                     fontSize: 11.5,
@@ -1346,14 +1441,16 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
   void _showQualitySelectSheet(BuildContext context, Song song) {
     final qualities = [
       {'name': 'FLAC 无损', 'target': 'flac', 'desc': '无损音频，位深与采样率以实际音源为准'},
-      {'name': '320k 极高', 'target': '320k', 'desc': 'MP3 320Kbps 发烧标准 纯正饱满'},
+      {'name': '320k 极高', 'target': '320k', 'desc': '优先此档；实际编码与码率以验证结果为准'},
       {'name': '256k 高品', 'target': '256k', 'desc': '优先 256Kbps；缺少此档时尝试更高品质音源'},
-      {'name': '128k 标准', 'target': '128k', 'desc': 'MP3 128Kbps 极速秒开 流畅省流'},
+      {'name': '128k 标准', 'target': '128k', 'desc': '优先标准档，实际码率以验证结果为准'},
     ];
     String? qualityTarget(String? value) {
       final quality = value?.trim().toLowerCase() ?? '';
-      if (quality.contains('flac') || quality.contains('lossless') ||
-          quality.contains('无损') || quality.contains('hires')) {
+      if (quality.contains('flac') ||
+          quality.contains('lossless') ||
+          quality.contains('无损') ||
+          quality.contains('hires')) {
         return 'flac';
       }
       for (final bitrate in ['320', '256', '128']) {
@@ -1361,22 +1458,43 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
       }
       return null;
     }
-    final selectedQuality = qualityTarget(song.audioUrlQuality) ??
-        qualityTarget(song.quality);
+
+    final selectedQuality = qualityTarget(_playerService.requestedQuality);
+    var pullBeyondTop = 0.0;
 
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF131A29),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) {
         return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification.depth != 0) return false;
+              if (notification is ScrollStartNotification ||
+                  notification is ScrollUpdateNotification) {
+                pullBeyondTop = 0;
+              } else if (notification is OverscrollNotification &&
+                  notification.dragDetails != null &&
+                  notification.overscroll < 0) {
+                pullBeyondTop -= notification.overscroll;
+              } else if (notification is ScrollEndNotification) {
+                final dismiss = pullBeyondTop >= 64;
+                pullBeyondTop = 0;
+                if (dismiss && ModalRoute.of(ctx)?.isCurrent == true) {
+                  Navigator.of(ctx).pop();
+                }
+              }
+              return false;
+            },
+            child: ListView(
+              shrinkWrap: true,
+              primary: false,
+              physics: const ClampingScrollPhysics(),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
               children: [
                 Center(
                   child: Container(
@@ -1390,16 +1508,42 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                   ),
                 ),
                 const Text(
-                  '选择音频解码规格',
-                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                  '选择音质偏好',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 const SizedBox(height: 12),
+                StreamBuilder<PlaybackDetails?>(
+                  stream: _playerService.playbackDetailsStream,
+                  initialData: _playerService.playbackDetails,
+                  builder: (context, snapshot) {
+                    final details = snapshot.data;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        '请求档位：${details?.requestedQuality ?? _playerService.requestedQuality}\n'
+                        '实际音频：${details?.actualLabel ?? '尚未验证'}\n'
+                        '播放路径：${details?.pathLabel ?? '尚未起播'}',
+                        style: const TextStyle(
+                          color: Colors.white60,
+                          fontSize: 12,
+                          height: 1.7,
+                        ),
+                      ),
+                    );
+                  },
+                ),
                 ...qualities.map((q) {
                   final isCur = selectedQuality == q['target'];
                   return ListTile(
                     dense: true,
                     leading: Icon(
-                      isCur ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                      isCur
+                          ? Icons.check_circle_rounded
+                          : Icons.radio_button_unchecked_rounded,
                       color: isCur ? const Color(0xFF6366F1) : Colors.white38,
                       size: 20,
                     ),
@@ -1412,16 +1556,25 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                     ),
                     subtitle: Text(
                       q['desc']!,
-                      style: const TextStyle(color: Colors.white38, fontSize: 11),
+                      style: const TextStyle(
+                        color: Colors.white38,
+                        fontSize: 11,
+                      ),
                     ),
                     onTap: () async {
                       Navigator.pop(ctx);
                       if (!isCur) {
-                        await _playerService.switchQuality(song, q['name']!);
+                        try {
+                          await _playerService.switchQuality(song, q['name']!);
+                        } catch (_) {
+                          return; // PlayerService reports the failure on its error stream.
+                        }
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text('音质偏好已设为: ${q['name']}；当前: ${_playerService.currentSong?.quality ?? song.quality}'),
+                              content: Text(
+                                '音质偏好：${q['name']}；实际：${_playerService.playbackDetails?.actualLabel ?? '尚未验证'}',
+                              ),
                               duration: const Duration(seconds: 1),
                             ),
                           );
@@ -1452,7 +1605,10 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
           builder: (context, setSheetState) {
             return SafeArea(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 16,
+                ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -1470,11 +1626,18 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                       children: [
                         Row(
                           children: const [
-                            Icon(Icons.equalizer_rounded, color: Color(0xFF818CF8)),
+                            Icon(
+                              Icons.equalizer_rounded,
+                              color: Color(0xFF818CF8),
+                            ),
                             SizedBox(width: 8),
                             Text(
                               '10段专业发烧均衡器 (EQ)',
-                              style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ],
                         ),
@@ -1482,16 +1645,33 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                           children: [
                             TextButton.icon(
                               style: TextButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
                                 visualDensity: VisualDensity.compact,
                               ),
-                              icon: const Icon(Icons.tune_rounded, size: 14, color: Color(0xFF818CF8)),
-                              label: const Text('系统杜比/音效', style: TextStyle(color: Color(0xFF818CF8), fontSize: 12)),
+                              icon: const Icon(
+                                Icons.tune_rounded,
+                                size: 14,
+                                color: Color(0xFF818CF8),
+                              ),
+                              label: const Text(
+                                '系统杜比/音效',
+                                style: TextStyle(
+                                  color: Color(0xFF818CF8),
+                                  fontSize: 12,
+                                ),
+                              ),
                               onPressed: () async {
-                                final ok = await _playerService.openSystemEqualizer();
+                                final ok = await _playerService
+                                    .openSystemEqualizer();
                                 if (!ok && context.mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(content: Text('当前设备未检测到独立系统音效面板，已使用内置EQ调节')),
+                                    const SnackBar(
+                                      content: Text(
+                                        '当前设备未检测到独立系统音效面板，已使用内置EQ调节',
+                                      ),
+                                    ),
                                   );
                                 }
                               },
@@ -1501,7 +1681,13 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                                 _playerService.resetEq();
                                 setSheetState(() {});
                               },
-                              child: const Text('重置原声', style: TextStyle(color: Colors.white54, fontSize: 12)),
+                              child: const Text(
+                                '重置原声',
+                                style: TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 12,
+                                ),
+                              ),
                             ),
                           ],
                         ),
@@ -1509,23 +1695,49 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                     ),
                     const SizedBox(height: 10),
 
+                    StreamBuilder<Map<String, dynamic>>(
+                      stream: _playerService.eqStream,
+                      builder: (context, snapshot) => SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          '音量平衡',
+                          style: TextStyle(color: Colors.white, fontSize: 14),
+                        ),
+                        subtitle: Text(
+                          '${_playerService.volumeBalanceStatus}\n支持带轨道标签的本地/缓存 MP3、FLAC；网络流不估算响度',
+                          style: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 11,
+                          ),
+                        ),
+                        value: _playerService.volumeBalanceEnabled,
+                        onChanged: (enabled) async {
+                          await _playerService.setVolumeBalanceEnabled(enabled);
+                        },
+                      ),
+                    ),
                     // 声学预设 Chips
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         children: PlayerService.eqPresets.keys.map((preset) {
-                          final isCur = _playerService.currentEqPreset == preset;
+                          final isCur =
+                              _playerService.currentEqPreset == preset;
                           return Padding(
                             padding: const EdgeInsets.only(right: 8),
                             child: ChoiceChip(
                               label: Text(preset),
                               selected: isCur,
                               selectedColor: const Color(0xFF6366F1),
-                              backgroundColor: Colors.white.withValues(alpha: 0.08),
+                              backgroundColor: Colors.white.withValues(
+                                alpha: 0.08,
+                              ),
                               labelStyle: TextStyle(
                                 color: isCur ? Colors.white : Colors.white70,
                                 fontSize: 12,
-                                fontWeight: isCur ? FontWeight.bold : FontWeight.normal,
+                                fontWeight: isCur
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
                               ),
                               onSelected: (_) {
                                 _playerService.setEqPreset(preset);
@@ -1543,47 +1755,63 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                       height: 170,
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: List.generate(PlayerService.eqBandFrequencies.length, (i) {
-                          final freq = PlayerService.eqBandFrequencies[i];
-                          final gain = _playerService.eqBands[i];
+                        children: List.generate(
+                          PlayerService.eqBandFrequencies.length,
+                          (i) {
+                            final freq = PlayerService.eqBandFrequencies[i];
+                            final gain = _playerService.eqBands[i];
 
-                          return Column(
-                            children: [
-                              Text(
-                                '${gain > 0 ? "+" : ""}${gain.toInt()}dB',
-                                style: const TextStyle(color: Colors.white38, fontSize: 9),
-                              ),
-                              Expanded(
-                                child: RotatedBox(
-                                  quarterTurns: 3,
-                                  child: SliderTheme(
-                                    data: SliderTheme.of(context).copyWith(
-                                      trackHeight: 3,
-                                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
-                                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 8),
-                                      activeTrackColor: const Color(0xFF6366F1),
-                                      inactiveTrackColor: Colors.white12,
-                                      thumbColor: Colors.white,
-                                    ),
-                                    child: Slider(
-                                      min: -12.0,
-                                      max: 12.0,
-                                      value: gain,
-                                      onChanged: (v) {
-                                        _playerService.setEqBand(i, v);
-                                        setSheetState(() {});
-                                      },
+                            return Column(
+                              children: [
+                                Text(
+                                  '${gain > 0 ? "+" : ""}${gain.toInt()}dB',
+                                  style: const TextStyle(
+                                    color: Colors.white38,
+                                    fontSize: 9,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: RotatedBox(
+                                    quarterTurns: 3,
+                                    child: SliderTheme(
+                                      data: SliderTheme.of(context).copyWith(
+                                        trackHeight: 3,
+                                        thumbShape: const RoundSliderThumbShape(
+                                          enabledThumbRadius: 5,
+                                        ),
+                                        overlayShape:
+                                            const RoundSliderOverlayShape(
+                                              overlayRadius: 8,
+                                            ),
+                                        activeTrackColor: const Color(
+                                          0xFF6366F1,
+                                        ),
+                                        inactiveTrackColor: Colors.white12,
+                                        thumbColor: Colors.white,
+                                      ),
+                                      child: Slider(
+                                        min: -12.0,
+                                        max: 12.0,
+                                        value: gain,
+                                        onChanged: (v) {
+                                          _playerService.setEqBand(i, v);
+                                          setSheetState(() {});
+                                        },
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                              Text(
-                                freq,
-                                style: const TextStyle(color: Colors.white60, fontSize: 10),
-                              ),
-                            ],
-                          );
-                        }),
+                                Text(
+                                  freq,
+                                  style: const TextStyle(
+                                    color: Colors.white60,
+                                    fontSize: 10,
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -1597,8 +1825,34 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
     );
   }
 
-  /// 现代化播放队列管理 (支持长按拖拽排序 ReorderableListView、左滑移除、清空)
+  /// 现代化播放队列管理 (支持自动定位当前曲目、长按拖拽排序 ReorderableListView、左滑移除、清空)
   void _showPlaylistQueueSheet(BuildContext context) {
+    final queueScrollController = ScrollController();
+    bool didInitialScroll = false;
+
+    void scrollToCurrent(List<Song> playlist, {bool animate = true}) {
+      final cur = _playerService.currentSong;
+      if (cur == null || playlist.isEmpty || !queueScrollController.hasClients) {
+        return;
+      }
+      final idx = playlist.indexWhere(
+        (s) => s == cur || (s.key == cur.key) || (s.id == cur.id && s.source == cur.source),
+      );
+      if (idx < 0) return;
+      const estimatedTileExtent = 64.0;
+      final maxExtent = queueScrollController.position.maxScrollExtent;
+      final target = ((idx * estimatedTileExtent) - 120.0).clamp(0.0, maxExtent);
+      if (animate) {
+        queueScrollController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+        );
+      } else {
+        queueScrollController.jumpTo(target);
+      }
+    }
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -1612,6 +1866,12 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
           initialData: _playerService.playlist,
           builder: (context, queueSnap) {
             final playlist = queueSnap.data ?? _playerService.playlist;
+            if (!didInitialScroll && playlist.isNotEmpty) {
+              didInitialScroll = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                scrollToCurrent(playlist, animate: false);
+              });
+            }
 
             return SafeArea(
               child: Container(
@@ -1631,12 +1891,28 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(
-                          '播放队列 (${playlist.length}首)',
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                        Flexible(
+                          child: Text(
+                            '播放队列 (${playlist.length}首)',
+                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                         Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
+                            if (playlist.isNotEmpty && _playerService.currentSong != null)
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                icon: const Icon(Icons.my_location_rounded, color: Color(0xFF34D399), size: 15),
+                                label: const Text('定位当前', style: TextStyle(color: Color(0xFFA7F3D0), fontSize: 12)),
+                                onPressed: () => scrollToCurrent(playlist, animate: true),
+                              ),
                             StreamBuilder<PlayMode>(
                               stream: _playerService.playModeStream,
                               initialData: _playerService.playMode,
@@ -1647,7 +1923,12 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                                 if (mode == PlayMode.shuffle) icon = Icons.shuffle_rounded;
                                 if (mode == PlayMode.sequentialPlaylists) icon = Icons.playlist_play_rounded;
                                 return TextButton.icon(
-                                  icon: Icon(icon, color: const Color(0xFF818CF8), size: 16),
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  icon: Icon(icon, color: const Color(0xFF818CF8), size: 15),
                                   label: Text(
                                     _playerService.playModeName,
                                     style: const TextStyle(color: Color(0xFFC7D2FE), fontSize: 12),
@@ -1656,9 +1937,13 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                                 );
                               },
                             ),
-                            const SizedBox(width: 4),
                             TextButton.icon(
-                              icon: const Icon(Icons.delete_sweep_rounded, size: 16, color: Colors.redAccent),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              icon: const Icon(Icons.delete_sweep_rounded, size: 15, color: Colors.redAccent),
                               label: const Text('清空', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
                               onPressed: () {
                                 _playerService.clearPlaylist();
@@ -1681,6 +1966,7 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
                             shadowColor: Colors.transparent,
                           ),
                           child: ReorderableListView.builder(
+                            scrollController: queueScrollController,
                             itemCount: playlist.length,
                             // ignore: deprecated_member_use
                             onReorder: (oldIdx, newIdx) {
@@ -1762,157 +2048,44 @@ class _PlayerBottomSheetState extends State<PlayerBottomSheet>
           },
         );
       },
-    );
+    ).whenComplete(queueScrollController.dispose);
   }
 
-  /// 睡眠定时器
+  /// 睡眠定时器（方案 A：快捷胶囊 + 小时/分钟双滚轮）
   void _showSleepTimerSheet(BuildContext context) {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF131A29),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 14),
-                    decoration: BoxDecoration(
-                      color: Colors.white24,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const Text(
-                  '睡眠定时关闭',
-                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 12),
-                _buildSleepOption(ctx, '15 分钟', () => _playerService.setSleepTimer(minutes: 15)),
-                _buildSleepOption(ctx, '30 分钟', () => _playerService.setSleepTimer(minutes: 30)),
-                _buildSleepOption(ctx, '45 分钟', () => _playerService.setSleepTimer(minutes: 45)),
-                _buildSleepOption(ctx, '60 分钟', () => _playerService.setSleepTimer(minutes: 60)),
-                _buildSleepOption(ctx, '播完当前歌曲后停止', () => _playerService.setSleepTimer(afterCurrentSong: true)),
-                if (_playerService.isSleepTimerActive)
-                  ListTile(
-                    dense: true,
-                    leading: const Icon(Icons.cancel_outlined, color: Colors.redAccent, size: 20),
-                    title: const Text('关闭定时器', style: TextStyle(color: Colors.redAccent, fontSize: 14)),
-                    onTap: () {
-                      _playerService.cancelSleepTimer();
-                      Navigator.pop(ctx);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已取消定时关闭'), duration: Duration(seconds: 1)),
-                      );
-                    },
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
+      builder: (_) => SleepTimerSheet(
+        playerService: _playerService,
+        onChanged: () {
+          if (mounted) setState(() {});
+        },
+      ),
     );
   }
 
-  Widget _buildSleepOption(BuildContext ctx, String label, VoidCallback onSelect) {
-    return ListTile(
-      dense: true,
-      leading: const Icon(Icons.timer_outlined, color: Color(0xFF818CF8), size: 20),
-      title: Text(label, style: const TextStyle(color: Colors.white, fontSize: 14)),
-      trailing: const Icon(Icons.chevron_right_rounded, color: Colors.white24, size: 18),
-      onTap: () {
-        onSelect();
-        Navigator.pop(ctx);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已开启定时: $label'), duration: const Duration(seconds: 1)),
-        );
-      },
-    );
-  }
-
-  /// 倍速播放
+  /// 倍速播放（夸克同款 0.5x ～ 3.0x 横向拨动刻度尺）
   void _showPlaybackSpeedSheet(BuildContext context) {
-    final speeds = [0.8, 1.0, 1.25, 1.5, 2.0];
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF131A29),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 14),
-                    decoration: BoxDecoration(
-                      color: Colors.white24,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const Text(
-                  '播放倍速设置',
-                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: speeds.map((speed) {
-                    final isCur = _playerService.playbackRate == speed;
-                    return InkWell(
-                      onTap: () {
-                        _playerService.setPlaybackRate(speed);
-                        Navigator.pop(ctx);
-                        setState(() {});
-                      },
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: isCur ? const Color(0xFF6366F1) : Colors.white.withValues(alpha: 0.08),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: isCur ? const Color(0xFF818CF8) : Colors.transparent,
-                          ),
-                        ),
-                        child: Text(
-                          '${speed}x',
-                          style: TextStyle(
-                            color: isCur ? Colors.white : Colors.white70,
-                            fontWeight: isCur ? FontWeight.bold : FontWeight.normal,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 12),
-              ],
-            ),
-          ),
-        );
-      },
+      builder: (_) => PlaybackSpeedSheet(
+        playerService: _playerService,
+        onChanged: () {
+          if (mounted) setState(() {});
+        },
+      ),
     );
   }
-
   /// 收藏至歌单弹窗
   void _showAddToPlaylistDialog(BuildContext context, Song song) {
     showModalBottomSheet(

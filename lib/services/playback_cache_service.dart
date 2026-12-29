@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
@@ -43,14 +44,31 @@ class PlaybackCacheSource {
   }
 }
 
+class PlaybackCacheStatus {
+  final int usedBytes;
+  final int maxBytes;
+  final bool wifiOnlyPreload;
+
+  const PlaybackCacheStatus(
+    this.usedBytes,
+    this.maxBytes,
+    this.wifiOnlyPreload,
+  );
+}
+
 /// A playback-only loopback proxy. Each native GET supplies both the player and
 /// its cache file; partial seeks are forwarded without assembling fragments.
 class PlaybackCacheService {
   static final instance = PlaybackCacheService();
   static const defaultMaxBytes = 1024 * 1024 * 1024;
   static const unusedTtl = Duration(days: 7);
+  static const _networkChannel = MethodChannel('com.dmusic.app/widget');
 
-  final int maxBytes;
+  int _maxBytes;
+  bool _wifiOnlyPreload = false;
+  File? _preferencesFile;
+  final Future<bool> Function() _isOnWifi;
+  final _changes = StreamController<void>.broadcast();
   final DateTime Function() _clock;
   Directory? _directory;
   Future<void>? _initialization;
@@ -68,13 +86,157 @@ class PlaybackCacheService {
 
   PlaybackCacheService({
     Directory? directory,
-    this.maxBytes = defaultMaxBytes,
+    int maxBytes = defaultMaxBytes,
     DateTime Function()? clock,
+    Future<bool> Function()? isOnWifi,
     // Keep the injectable directory argument public while the field is private.
     // ignore: prefer_initializing_formals
   }) : _directory = directory,
+       _preferencesFile = directory == null
+           ? null
+           : File('${directory.path}/preferences.json'),
+       _maxBytes = maxBytes,
+       _isOnWifi = isOnWifi ?? _connectedThroughWifi,
        _clock = clock ?? DateTime.now {
     if (maxBytes < 1) throw ArgumentError.value(maxBytes, 'maxBytes');
+  }
+
+  int get maxBytes => _maxBytes;
+  Stream<void> get changes => _changes.stream;
+
+  static Future<bool> _connectedThroughWifi() async =>
+      await _networkChannel.invokeMethod<bool>('isWifiConnected') ?? false;
+
+  Future<bool> mayPreloadNetwork() async {
+    try {
+      await _ensure();
+      return !_wifiOnlyPreload || await _isOnWifi();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<PlaybackCacheStatus> status() async {
+    await _ensure();
+    return _serial(() async {
+      await _periodicCleanup();
+      final saved = _entries.values.fold(0, (sum, entry) => sum + entry.size);
+      final receiving = _writers.values.fold(
+        0,
+        (sum, writer) => sum + writer.received,
+      );
+      return PlaybackCacheStatus(
+        saved + receiving,
+        _maxBytes,
+        _wifiOnlyPreload,
+      );
+    });
+  }
+
+  Future<void> setMaxBytes(int bytes) async {
+    if (bytes < 1) throw ArgumentError.value(bytes, 'bytes');
+    await _ensure();
+    await _serial(() async {
+      if (bytes == _maxBytes) return;
+      await _savePreferences(bytes, _wifiOnlyPreload);
+      _maxBytes = bytes;
+      await _trim(0);
+      await _persist();
+      _notifyChange();
+    });
+  }
+
+  Future<void> setWifiOnlyPreload(bool enabled) async {
+    await _ensure();
+    await _serial(() async {
+      if (enabled == _wifiOnlyPreload) return;
+      await _savePreferences(_maxBytes, enabled);
+      _wifiOnlyPreload = enabled;
+      _notifyChange();
+    });
+  }
+
+  Future<void> clearUnused() async {
+    await _ensure();
+    await _serial(() async {
+      for (final entry in _entries.values.toList()) {
+        if (!_pinned(entry)) await _remove(entry);
+      }
+      await _clean();
+    });
+  }
+
+  /// Check complete, previously validated cache entries without touching LRU
+  /// timestamps or hashing the entire playlist. Playback itself verifies the
+  /// full file again before use.
+  Future<Set<String>> completeSongKeys(Iterable<Song> songs) async {
+    await _ensure();
+    final byIdentity = {for (final song in songs) _identity(song): song};
+    // Read a snapshot rather than holding the cache write queue while the UI
+    // checks files. Recheck identity after I/O in case cleanup won the race.
+    final entries = _entries.values.toList();
+    final keys = <String>{};
+    final expiry = _clock().subtract(unusedTtl);
+    for (final entry in entries) {
+      final song = byIdentity[entry.identity];
+      if (song == null ||
+          _invalidated.contains(entry.key) ||
+          (!_pinned(entry) && entry.used.isBefore(expiry))) {
+        continue;
+      }
+      final requested = song.audioUrlQuality;
+      final quality =
+          requested == null || requested.isEmpty || requested == 'auto'
+          ? '256k'
+          : requested;
+      if (_rank(entry.info, quality) >= 100 ||
+          !entry.info.matchesDuration(song.durationSeconds)) {
+        continue;
+      }
+      if (await _sameSize(_file(entry.name), entry.size) &&
+          identical(_entries[entry.key], entry) &&
+          !_invalidated.contains(entry.key)) {
+        keys.add(song.key);
+      }
+    }
+    return keys;
+  }
+
+  void _notifyChange() {
+    if (!_changes.isClosed) _changes.add(null);
+  }
+
+  Future<void> _loadPreferences() async {
+    try {
+      _preferencesFile ??= File(
+        '${(await getApplicationSupportDirectory()).path}/play_cache_preferences.json',
+      );
+      final file = _preferencesFile!;
+      if (!await _regularFile(file)) return;
+      final data = jsonDecode(await file.readAsString());
+      if (data is! Map) return;
+      final max = data['maxBytes'];
+      if (max is int && max > 0) _maxBytes = max;
+      _wifiOnlyPreload = data['wifiOnlyPreload'] == true;
+    } catch (_) {
+      // A settings read failure must not prevent playback.
+    }
+  }
+
+  Future<void> _savePreferences(int max, bool wifiOnly) async {
+    final file = _preferencesFile;
+    if (file == null) throw StateError('缓存设置目录不可用');
+    await file.parent.create(recursive: true);
+    final temporary = File('${file.path}.${_token()}.tmp');
+    try {
+      await temporary.writeAsString(
+        jsonEncode({'maxBytes': max, 'wifiOnlyPreload': wifiOnly}),
+        flush: true,
+      );
+      await temporary.rename(file.path);
+    } finally {
+      if (await _regularFile(temporary)) await temporary.delete();
+    }
   }
 
   Future<T> _serial<T>(Future<T> Function() action) {
@@ -136,6 +298,7 @@ class PlaybackCacheService {
   }
 
   Future<void> _initialize() async {
+    await _loadPreferences();
     _directory ??= Directory(
       '${(await getTemporaryDirectory()).path}/play_cache',
     );
@@ -215,6 +378,7 @@ class PlaybackCacheService {
     _entries.remove(entry.key);
     _invalidated.remove(entry.key);
     await _deleteOwned(entry.name);
+    _notifyChange();
   }
 
   Future<void> _removeInvalidated() async {
@@ -335,6 +499,10 @@ class PlaybackCacheService {
               _pins[entry.key] = count;
             }
             await _removeInvalidated();
+            if (_usedBytes > maxBytes) {
+              await _trim(0);
+              await _persist();
+            }
           }),
         );
       }
@@ -439,7 +607,13 @@ class PlaybackCacheService {
     }
     await Future.wait(source.transfers.map((t) => t.done.future));
     source.client.close();
-    await _serial(_removeInvalidated);
+    await _serial(() async {
+      await _removeInvalidated();
+      if (_usedBytes > maxBytes) {
+        await _trim(0);
+        await _persist();
+      }
+    });
   }
 
   Future<_Writer?> _beginWriter(_Source source, int? total) =>
@@ -619,7 +793,10 @@ class PlaybackCacheService {
     writer.handle = null;
     await _serial(() async {
       try {
-        if (!complete || !hadHandle || writer.received != writer.reserved) {
+        if (!complete ||
+            !hadHandle ||
+            writer.received != writer.reserved ||
+            writer.received > maxBytes) {
           return;
         }
         final part = _file(writer.name);
@@ -685,6 +862,7 @@ class PlaybackCacheService {
           rethrow;
         }
         if (old != null) await _deleteOwned(old.name);
+        _notifyChange();
       } finally {
         _writers.remove(source.identity);
         await _deleteOwned(writer.name);
@@ -699,7 +877,11 @@ class PlaybackCacheService {
       final entry = _entries[key];
       if (entry != null) {
         _invalidated.add(key);
-        if (!_pinned(entry)) await _remove(entry);
+        if (!_pinned(entry)) {
+          await _remove(entry);
+        } else {
+          _notifyChange();
+        }
       }
       await _persist();
     });
@@ -721,6 +903,7 @@ class PlaybackCacheService {
       } catch (_) {}
     }
     await _server?.close(force: true);
+    unawaited(_changes.close());
   }
 }
 

@@ -89,7 +89,7 @@ class DMusicMediaSessionObserver(
         detachController()
         focus.dispose()
         focus = newFocusManager()
-        if (controllerGeneration != sessionGeneration) lastPlaying = null
+        lastPlaying = null
         active = true
         connectionGeneration = sessionGeneration
         controllerGeneration = sessionGeneration
@@ -118,16 +118,21 @@ class DMusicMediaSessionObserver(
 
     private fun publishPlaying(playing: Boolean) {
         handler.removeCallbacks(poll)
-        handler.removeCallbacks(renewIndicator)
         focus.setPlaying(playing)
         if (lastPlaying != playing) {
             lastPlaying = playing
             onPlayingChanged(playing)
+            // Position updates arrive more often than the renewal interval.
+            // Start the loop on the transition to playing and let it keep its deadline.
+            if (playing) {
+                handler.postDelayed(renewIndicator, DMusicAppWidgetProvider.PLAYBACK_INDICATOR_RENEW_MS)
+            } else {
+                handler.removeCallbacks(renewIndicator)
+            }
         }
         if (playing) {
             DMusicWidgetPlaybackState.heartbeat(context, controllerGeneration)
             handler.postDelayed(poll, 10_000L)
-            handler.postDelayed(renewIndicator, DMusicAppWidgetProvider.PLAYBACK_INDICATOR_RENEW_MS)
         }
     }
 

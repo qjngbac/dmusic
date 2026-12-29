@@ -5,7 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.Equalizer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import android.os.Looper
 import android.util.Log
 import com.dmusic.runtimebridge.DMusicRuntimeDelegate
@@ -202,6 +209,7 @@ class DMusicEngineBridge(context: Context, messenger: BinaryMessenger) : DMusicR
                     title = call.argument<String>("title"),
                     artist = call.argument<String>("artist"),
                     progress = call.argument<String>("progress"),
+                    duration = call.argument<String>("duration"),
                     isFavorite = call.argument<Boolean>("isFavorite"),
                     playMode = call.argument<String>("playMode"),
                     quality = call.argument<String>("quality"),
@@ -242,9 +250,29 @@ class DMusicEngineBridge(context: Context, messenger: BinaryMessenger) : DMusicR
                 result.success(true)
             }
             "widgetHeartbeat" -> result.success(generation != null && accepts(generation))
+            "isWifiConnected" -> {
+                val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
+                val capabilities = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
+                result.success(capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
+            }
             "openFolder" -> result.success(openFolder(call.argument<String>("path") ?: ""))
             "setEqualizerBands" -> setEqualizerBands(call, result)
             "openSystemEqualizer" -> result.success(openSystemEqualizer())
+            "getKeepAliveStatus" -> {
+                val notifEnabled = NotificationManagerCompat.from(appContext).areNotificationsEnabled()
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val ignoringBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true
+                } else {
+                    true
+                }
+                result.success(mapOf(
+                    "notificationsEnabled" to notifEnabled,
+                    "ignoringBatteryOptimizations" to ignoringBattery,
+                ))
+            }
+            "openNotificationSettings" -> result.success(openNotificationSettings())
+            "openBatteryOptimizationSettings" -> result.success(openBatteryOptimizationSettings())
             else -> result.notImplemented()
         }
     }
@@ -286,6 +314,49 @@ class DMusicEngineBridge(context: Context, messenger: BinaryMessenger) : DMusicR
         }
     }
 
+    private fun openNotificationSettings(): Boolean = try {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, appContext.packageName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${appContext.packageName}")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        }
+        (weakActivity.get() ?: appContext).startActivity(intent)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun openBatteryOptimizationSettings(): Boolean = try {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:${appContext.packageName}")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${appContext.packageName}")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        }
+        val target = if (intent.resolveActivity(appContext.packageManager) != null) {
+            intent
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${appContext.packageName}")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        }
+        (weakActivity.get() ?: appContext).startActivity(target)
+        true
+    } catch (_: Exception) {
+        false
+    }
     private fun openSystemEqualizer(): Boolean = try {
         val intent = Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL).apply {
             putExtra(AudioEffect.EXTRA_PACKAGE_NAME, appContext.packageName)

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dmusic_app/models/song.dart';
 import 'package:dmusic_app/services/database_service.dart';
 import 'package:dmusic_app/services/download_service.dart';
+import 'package:dmusic_app/services/playback_cache_service.dart';
 import 'package:dmusic_app/services/player_service.dart';
 import 'package:dmusic_app/views/library_tab.dart';
 import 'package:dmusic_app/views/player_bottom_sheet.dart';
@@ -93,6 +94,9 @@ void main() {
       downloaded.copyWith(localFilePath: null, fileSizeBytes: 0, size: ''),
     );
     player = PlayerService();
+    // The widget reads a real cache snapshot. Initialize filesystem state
+    // outside the fake frame clock so file work survives route teardown.
+    await PlaybackCacheService.instance.status();
     await Future<void>.delayed(Duration.zero);
   });
 
@@ -116,6 +120,208 @@ void main() {
     await tester.tap(find.text(song.quality));
     await tester.pumpAndSettle();
   }
+
+  bool selectedLibraryTab(WidgetTester tester, String title) {
+    final container = find.ancestor(
+      of: find.text(title),
+      matching: find.byType(AnimatedContainer),
+    );
+    final decoration = tester.widget<AnimatedContainer>(container.first)
+        .decoration! as BoxDecoration;
+    return decoration.color == const Color(0xFF6366F1);
+  }
+
+  testWidgets('library follows a horizontal drag and snaps across its four tabs', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const MaterialApp(home: LibraryTab()));
+    await tester.pumpAndSettle();
+
+    final downloadedTitle = find.text(downloaded.name);
+    final originalX = tester.getTopLeft(downloadedTitle).dx;
+    final gesture = await tester.startGesture(const Offset(345, 570));
+    await gesture.moveBy(const Offset(-24, 0));
+    await gesture.moveBy(const Offset(-106, 0));
+    await tester.pump();
+    expect(tester.getTopLeft(downloadedTitle).dx, lessThan(originalX - 50));
+    await gesture.moveBy(const Offset(-180, 0));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(selectedLibraryTab(tester, '歌单合集'), isTrue);
+    expect(find.text('UI playlist'), findsOneWidget);
+
+    Future<void> dragPage(double dx) async {
+      await tester.dragFrom(const Offset(215, 570), Offset(dx, 0));
+      await tester.pumpAndSettle();
+    }
+
+    await dragPage(-295);
+    expect(selectedLibraryTab(tester, '我的收藏'), isTrue);
+    await dragPage(-295);
+    expect(selectedLibraryTab(tester, '播放历史'), isTrue);
+    await dragPage(295);
+    expect(selectedLibraryTab(tester, '我的收藏'), isTrue);
+    await tester.tap(find.text('全部歌曲'));
+    await tester.pumpAndSettle();
+    expect(selectedLibraryTab(tester, '全部歌曲'), isTrue);
+    expect(downloadedTitle, findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('library filter gestures scroll their own row without paging', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(361, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const MaterialApp(home: LibraryTab()));
+    await tester.pumpAndSettle();
+
+    Finder filterRow(String label) => find.ancestor(
+      of: find.text(label),
+      matching: find.byType(SingleChildScrollView),
+    ).first;
+
+    final sizeFilter = filterRow('大小: ');
+    final sizeScroll = tester.state<ScrollableState>(find.descendant(
+      of: sizeFilter,
+      matching: find.byType(Scrollable),
+    ));
+    await tester.drag(sizeFilter, const Offset(-270, 0));
+    await tester.pumpAndSettle();
+    expect(sizeScroll.position.pixels, greaterThan(0));
+
+    await tester.drag(filterRow('平台: '), const Offset(-270, 0));
+    await tester.pumpAndSettle();
+    expect(selectedLibraryTab(tester, '全部歌曲'), isTrue);
+
+    final filterOffset = sizeScroll.position.pixels;
+    await tester.tap(find.text('歌单合集'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全部歌曲'));
+    await tester.pumpAndSettle();
+    final restoredSizeFilter = find.descendant(
+      of: filterRow('大小: '),
+      matching: find.byType(Scrollable),
+    );
+    expect(
+      tester.state<ScrollableState>(restoredSizeFilter).position.pixels,
+      filterOffset,
+    );
+
+    tester.view.physicalSize = const Size(361, 420);
+    await tester.pumpAndSettle();
+    final list = find.descendant(
+      of: find.byType(CustomScrollView),
+      matching: find.byType(Scrollable),
+    ).first;
+    final verticalScroll = tester.state<ScrollableState>(list);
+    await tester.dragFrom(const Offset(150, 335), const Offset(0, -130));
+    await tester.pumpAndSettle();
+    expect(verticalScroll.position.pixels, greaterThan(0));
+    expect(selectedLibraryTab(tester, '全部歌曲'), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('only a settled library page change clears batch selection', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const MaterialApp(home: LibraryTab()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('批量管理'));
+    await tester.pumpAndSettle();
+
+    final drag = await tester.startGesture(const Offset(345, 590));
+    await drag.moveBy(const Offset(-24, 0));
+    await drag.moveBy(const Offset(-250, 0));
+    await tester.pump();
+    expect(selectedLibraryTab(tester, '歌单合集'), isTrue);
+    await drag.moveBy(const Offset(250, 0));
+    await tester.pump(const Duration(milliseconds: 200));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(selectedLibraryTab(tester, '全部歌曲'), isTrue);
+    expect(find.byTooltip('退出多选'), findsOneWidget);
+
+    await tester.dragFrom(const Offset(345, 590), const Offset(-295, 0));
+    await tester.pumpAndSettle();
+    expect(selectedLibraryTab(tester, '歌单合集'), isTrue);
+    await tester.tap(find.text('全部歌曲'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('退出多选'), findsNothing);
+    expect(find.text('批量管理'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('downloaded-song selection increases spacing left of Delete', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(380, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const MaterialApp(home: LibraryTab()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('批量管理'));
+    await tester.pumpAndSettle();
+
+    final buttons = [
+      for (final label in ['退出多选', '批量加入合集', '导出到公开存储', '批量分享'])
+        tester.getCenter(find.byTooltip(label)),
+    ];
+    for (var index = 1; index < buttons.length; index++) {
+      expect(buttons[index].dx - buttons[index - 1].dx, closeTo(39, 0.1));
+    }
+    final delete = find.widgetWithText(FilledButton, '删除(0)');
+    expect(tester.getCenter(delete).dy, buttons.last.dy);
+    expect(tester.getRect(delete).left, greaterThan(buttons.last.dx));
+    expect(tester.takeException(), isNull);
+    tester.view.physicalSize = const Size(361, 760);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(delete).right, lessThan(361));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('favorites selection increases spacing left of Unfavorite', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(361, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final db = DatabaseService();
+    await tester.runAsync(() => db.toggleFavorite(online));
+    addTearDown(() => db.toggleFavorite(online));
+    await tester.pumpWidget(const MaterialApp(home: LibraryTab()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('我的收藏'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('批量管理'));
+    await tester.pumpAndSettle();
+
+    final buttons = [
+      for (final label in ['退出多选', '批量加入合集', '批量分享'])
+        tester.getCenter(find.byTooltip(label)),
+    ];
+    for (var index = 1; index < buttons.length; index++) {
+      expect(buttons[index].dx - buttons[index - 1].dx, closeTo(39, 0.1));
+    }
+    final cancel = find.widgetWithText(FilledButton, '取消(0)');
+    expect(tester.getCenter(cancel).dy, buttons.last.dy);
+    expect(tester.getRect(cancel).left, greaterThan(buttons.last.dx));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final desired in ['256k', '256', '256k 高品']) {
     final actual = desired == '256' ? 'MP3 320kbps' : 'FLAC 16bit/44.1kHz';
@@ -150,7 +356,7 @@ void main() {
     );
   }
 
-  testWidgets('quality menu uses actual tier without a requested quality', (
+  testWidgets('catalog tier cannot replace the default requested quality', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(430, 1000);
@@ -162,7 +368,7 @@ void main() {
       online.copyWith(quality: 'MP3 320kbps', audioUrlQuality: null),
     );
     final selected = find.ancestor(
-      of: find.text('320k 极高'),
+      of: find.text('256k 高品'),
       matching: find.byType(ListTile),
     );
     expect(
@@ -172,6 +378,54 @@ void main() {
       ),
       findsOneWidget,
     );
+    expect(find.textContaining('请求档位：256k'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('downward drag on a quality row dismisses the sheet', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 880);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await restore(tester, online);
+
+    expect(find.text('选择音质偏好'), findsOneWidget);
+    await tester.drag(find.text('256k 高品'), const Offset(0, 310));
+    await tester.pumpAndSettle();
+
+    expect(find.text('选择音质偏好'), findsNothing);
+    expect(find.byType(PlayerBottomSheet), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('short quality sheet viewport scrolls before dismissing at the top', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 880);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await restore(tester, online);
+    tester.view.physicalSize = const Size(412, 405);
+    await tester.pumpAndSettle();
+
+    final scroller = find.descendant(
+      of: find.byType(BottomSheet),
+      matching: find.byType(Scrollable),
+    );
+    final position = tester.state<ScrollableState>(scroller).position;
+    expect(position.maxScrollExtent, greaterThan(0));
+    await tester.drag(scroller, const Offset(0, -125));
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(0));
+
+    position.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.dragFrom(tester.getTopLeft(scroller) + const Offset(70, 60), const Offset(0, 200));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

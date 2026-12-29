@@ -423,4 +423,25 @@ void main() {
       expect(info.matchesQuality('flac'), true);
     },
   );
+  test(
+    'Xing header with minor ID3v1/padding overcount on >=64KB MP3 still passes',
+    () async {
+      final bytes = mp3Fixture(frames: 200, xingFrames: 200);
+      expect(bytes.length, greaterThanOrEqualTo(65536));
+      bytes.setRange(48, 52, be32(bytes.length + 259));
+      final info = await inspect(bytes);
+      expect(info.isValid, true);
+      expect(info.format, 'MP3');
+      bytes.setRange(48, 52, be32(bytes.length + 5000));
+      final truncated = await inspect(bytes);
+      expect(truncated.isValid, false);
+    },
+  );
+  test('consecutive double ID3v2 tags before MP3 frames are skipped', () async {
+    final tag = [0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 10, ...List.filled(10, 0)];
+    final bytes = [...tag, ...tag, ...mp3Fixture(frames: 10)];
+    final info = await inspect(bytes);
+    expect(info.isValid, true);
+    expect(info.format, 'MP3');
+  });
 }

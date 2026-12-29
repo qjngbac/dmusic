@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import '../models/song.dart';
+import '../services/fallback_cover_service.dart';
 import '../services/database_service.dart';
 import '../services/player_service.dart';
 import '../services/music_api.dart';
@@ -94,14 +95,7 @@ class SongOptionsSheet {
                 ),
               ],
             ),
-            child: song.coverUrl.isNotEmpty
-                ? Image.network(
-                    song.coverUrl,
-                    fit: BoxFit.cover,
-                    errorBuilder: (context, error, stackTrace) =>
-                        const Icon(Icons.music_note_rounded, color: Colors.white38, size: 28),
-                  )
-                : const Icon(Icons.music_note_rounded, color: Colors.white38, size: 28),
+            child: SongCoverImage(song: song, fit: BoxFit.cover),
           ),
         ),
         const SizedBox(width: 14),
@@ -465,8 +459,10 @@ class SongOptionsSheet {
     );
   }
 
-  /// 全网其他音源版本候选弹窗
+  /// 全网其他音源版本候选弹窗（统一精准过滤、最佳匹配徽章与防重叠排版）
   static void _showAlternativeSourcesSheet(BuildContext context, Song song) {
+    Future<List<Song>> searchFuture = MusicApi.searchAlternatives(song);
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -475,106 +471,297 @@ class SongOptionsSheet {
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 14),
-                    decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2)),
-                  ),
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return SafeArea(
+              child: Container(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.82,
                 ),
-                Row(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Icon(Icons.swap_horiz_rounded, color: Color(0xFF818CF8), size: 20),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '全网候选版本: 《${song.name}》',
-                        style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        margin: const EdgeInsets.only(bottom: 12),
+                        decoration: BoxDecoration(
+                          color: Colors.white24,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF6366F1).withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(
+                            Icons.swap_horizontal_circle_rounded,
+                            color: Color(0xFF818CF8),
+                            size: 20,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '全网换源 / 升级无损',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '《${song.name}》- ${song.artist} · 原音源：${song.source}',
+                                style: const TextStyle(color: Colors.white54, fontSize: 11.5),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.refresh_rounded, color: Colors.white70, size: 20),
+                          tooltip: '重新检索全网可用源',
+                          onPressed: () {
+                            setSheetState(() {
+                              searchFuture = MusicApi.searchAlternatives(song);
+                            });
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    const Divider(color: Colors.white12, height: 1),
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF10B981).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: const Color(0xFF10B981).withValues(alpha: 0.28),
+                        ),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.verified_rounded, color: Color(0xFF34D399), size: 15),
+                          SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              '已精准过滤：仅保留同名且同歌手的可用源',
+                              style: TextStyle(
+                                color: Color(0xFFA7F3D0),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Flexible(
+                      child: FutureBuilder<List<Song>>(
+                        future: searchFuture,
+                        builder: (context, snapshot) {
+                          if (snapshot.connectionState == ConnectionState.waiting) {
+                            return const SizedBox(
+                              height: 150,
+                              child: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    CircularProgressIndicator(strokeWidth: 2.2, color: Color(0xFF818CF8)),
+                                    SizedBox(height: 12),
+                                    Text(
+                                      '正在并发检索全网各主流平台可用音源...',
+                                      style: TextStyle(color: Colors.white60, fontSize: 12.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
+                          final list = snapshot.data ?? [];
+                          if (list.isEmpty) {
+                            return const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 34),
+                              child: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.music_off_rounded, color: Colors.white24, size: 42),
+                                    SizedBox(height: 10),
+                                    Text(
+                                      '全网其他平台暂未检索到同名且同歌手的可用源',
+                                      style: TextStyle(color: Colors.white54, fontSize: 13),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
+                          return ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: list.length,
+                            itemBuilder: (context, i) {
+                              final alt = list[i];
+                              final isBestMatch = i == 0 &&
+                                  Song.cleanTitle(alt.name).toLowerCase() ==
+                                      Song.cleanTitle(song.name).toLowerCase() &&
+                                  Song.isArtistMatch(alt.artist, song.artist);
+
+                              return Container(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: isBestMatch
+                                      ? const Color(0xFF10B981).withValues(alpha: 0.08)
+                                      : Colors.white.withValues(alpha: 0.04),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: isBestMatch
+                                        ? const Color(0xFF10B981).withValues(alpha: 0.35)
+                                        : Colors.white.withValues(alpha: 0.06),
+                                  ),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            alt.name,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          const SizedBox(height: 5),
+                                          Wrap(
+                                            spacing: 5,
+                                            runSpacing: 4,
+                                            crossAxisAlignment: WrapCrossAlignment.center,
+                                            children: [
+                                              if (isBestMatch)
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFF10B981).withValues(alpha: 0.2),
+                                                    borderRadius: BorderRadius.circular(4),
+                                                    border: Border.all(
+                                                      color: const Color(0xFF10B981).withValues(alpha: 0.5),
+                                                    ),
+                                                  ),
+                                                  child: const Text(
+                                                    '最佳匹配',
+                                                    style: TextStyle(
+                                                      color: Color(0xFF34D399),
+                                                      fontSize: 9.5,
+                                                      fontWeight: FontWeight.bold,
+                                                    ),
+                                                  ),
+                                                ),
+                                              _buildSourceBadge(alt.source),
+                                              if (alt.quality.isNotEmpty)
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFF818CF8).withValues(alpha: 0.14),
+                                                    borderRadius: BorderRadius.circular(4),
+                                                  ),
+                                                  child: Text(
+                                                    alt.quality,
+                                                    style: const TextStyle(
+                                                      color: Color(0xFFC7D2FE),
+                                                      fontSize: 9.5,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            alt.artist +
+                                                (alt.durationSeconds > 0
+                                                    ? ' · ${(alt.durationSeconds ~/ 60).toString().padLeft(2, '0')}:${(alt.durationSeconds % 60).toString().padLeft(2, '0')}'
+                                                    : ''),
+                                            style: const TextStyle(color: Colors.white54, fontSize: 11),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        IconButton(
+                                          constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                                          padding: EdgeInsets.zero,
+                                          tooltip: '试听该音源',
+                                          icon: const Icon(
+                                            Icons.play_circle_fill_rounded,
+                                            color: Color(0xFF6366F1),
+                                            size: 26,
+                                          ),
+                                          onPressed: () {
+                                            Navigator.pop(ctx);
+                                            PlayerService().playSong(alt);
+                                          },
+                                        ),
+                                        const SizedBox(width: 4),
+                                        IconButton(
+                                          constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                                          padding: EdgeInsets.zero,
+                                          tooltip: '下载该音源',
+                                          icon: const Icon(
+                                            Icons.download_rounded,
+                                            color: Color(0xFF10B981),
+                                            size: 22,
+                                          ),
+                                          onPressed: () {
+                                            Navigator.pop(ctx);
+                                            DownloadSheet.show(context, alt);
+                                          },
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          );
+                        },
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                FutureBuilder<List<Song>>(
-                  future: MusicApi.searchAlternatives(song),
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const SizedBox(
-                        height: 140,
-                        child: Center(
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF818CF8)),
-                        ),
-                      );
-                    }
-                    final list = snapshot.data ?? [];
-                    if (list.isEmpty) {
-                      return const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 30),
-                        child: Center(
-                          child: Text('全网其他平台暂未检索到更多同名版本', style: TextStyle(color: Colors.white38, fontSize: 13)),
-                        ),
-                      );
-                    }
-                    return ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 320),
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        itemCount: list.length,
-                        separatorBuilder: (context, index) => const Divider(color: Colors.white10, height: 1),
-                        itemBuilder: (context, i) {
-                          final alt = list[i];
-                          return ListTile(
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                            leading: _buildSourceBadge(alt.source),
-                            title: Text(
-                              alt.name,
-                              style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            subtitle: Text(
-                              '${alt.artist} · ${alt.quality}',
-                              style: const TextStyle(color: Colors.white54, fontSize: 11),
-                              maxLines: 1,
-                            ),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.play_circle_fill_rounded, color: Color(0xFF6366F1), size: 24),
-                                  onPressed: () {
-                                    Navigator.pop(ctx);
-                                    PlayerService().playSong(alt);
-                                  },
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.download_rounded, color: Color(0xFF10B981), size: 22),
-                                  onPressed: () {
-                                    Navigator.pop(ctx);
-                                    DownloadSheet.show(context, alt);
-                                  },
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );

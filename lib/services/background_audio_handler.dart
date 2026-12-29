@@ -4,6 +4,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:audioplayers/audioplayers.dart';
 
 import '../models/song.dart';
+import 'fallback_cover_service.dart';
 import 'player_service.dart';
 import 'widget_service.dart';
 
@@ -14,9 +15,9 @@ Future<DMusicAudioHandler> initializeBackgroundAudio() async {
       androidNotificationChannelId: 'dmusic_playback_channel',
       androidNotificationChannelName: 'DMusic 音乐后台播放',
       androidNotificationIcon: 'drawable/ic_notification',
-      androidNotificationOngoing: true,
-      androidResumeOnClick: false,
-      androidStopForegroundOnPause: true,
+      androidNotificationOngoing: false,
+      androidResumeOnClick: true,
+      androidStopForegroundOnPause: false,
     ),
   );
   await handler._sessionActivation;
@@ -61,6 +62,7 @@ class DMusicAudioHandler extends BaseAudioHandler {
   final Future<void> Function() _ensureSessionOpen;
   final _subscriptions = <StreamSubscription<dynamic>>[];
   bool _stopped = false;
+  bool _hasActiveSession = false;
   bool _disposed = false;
   bool? _mediaSessionActive;
   int _commandGeneration = 0;
@@ -75,13 +77,38 @@ class DMusicAudioHandler extends BaseAudioHandler {
     duration: current && _player.currentDuration > Duration.zero
         ? _player.currentDuration
         : Duration(seconds: song.durationSeconds),
-    artUri: song.coverUrl.isEmpty ? null : Uri.tryParse(song.coverUrl),
+    artUri: _resolveArtUriSync(song),
   );
+
+  Uri? _resolveArtUriSync(Song song) {
+    if (song.coverUrl.trim().isNotEmpty) {
+      return Uri.tryParse(song.coverUrl.trim());
+    }
+    final fallbackPath = FallbackCoverService.cachedFilePathSync(song);
+    if (fallbackPath != null) {
+      return Uri.file(fallbackPath);
+    }
+    return null;
+  }
+
+  Future<void> _ensureFallbackArt(Song song) async {
+    final path = await FallbackCoverService.ensureCachedFilePath(song);
+    if (_disposed || path == null) return;
+    final current = _player.currentSong;
+    if (current != null && current.key == song.key && current.coverUrl.trim().isEmpty) {
+      mediaItem.add(_mediaItem(current, current: true));
+    }
+  }
 
   void _publish() {
     if (_disposed) return;
     final current = _player.currentSong;
     mediaItem.add(current == null ? null : _mediaItem(current, current: true));
+    if (current != null &&
+        current.coverUrl.trim().isEmpty &&
+        FallbackCoverService.cachedFilePathSync(current) == null) {
+      unawaited(_ensureFallbackArt(current));
+    }
     queue.add(_player.playlist.map((song) => _mediaItem(song)).toList());
     _publishState();
   }
@@ -89,12 +116,15 @@ class DMusicAudioHandler extends BaseAudioHandler {
   void _publishState() {
     if (_disposed) return;
     final playing = _player.isPlaying || _player.isTransitioning;
-    if (playing) _stopped = false;
+    if (playing) {
+      _stopped = false;
+      _hasActiveSession = true;
+    }
     final idle =
         _stopped ||
         _player.currentSong == null ||
         (!playing &&
-            (_player.isRestoredSession ||
+            ((_player.isRestoredSession && !_hasActiveSession) ||
                 _player.playerState == PlayerState.stopped ||
                 _player.playerState == PlayerState.disposed));
     final processing = idle
@@ -145,6 +175,26 @@ class DMusicAudioHandler extends BaseAudioHandler {
   }
 
   @override
+  Future<List<MediaItem>> getChildren(
+    String parentMediaId, [
+    Map<String, dynamic>? options,
+  ]) async {
+    if (parentMediaId == AudioService.recentRootId) {
+      final current = _player.currentSong;
+      if (current != null) {
+        return [_mediaItem(current, current: true)];
+      }
+      if (_player.playlist.isNotEmpty) {
+        return [_mediaItem(_player.playlist.first)];
+      }
+      return const [];
+    }
+    if (parentMediaId == AudioService.browsableRootId) {
+      return _player.playlist.map((song) => _mediaItem(song)).toList();
+    }
+    return const [];
+  }
+  @override
   Future<void> play() async {
     final command = ++_commandGeneration;
     await _ensureSessionOpen();
@@ -177,6 +227,7 @@ class DMusicAudioHandler extends BaseAudioHandler {
       return;
     }
     _stopped = true;
+    _hasActiveSession = false;
     _publishState();
     await super.stop();
     await _sessionActivation;
@@ -195,6 +246,7 @@ class DMusicAudioHandler extends BaseAudioHandler {
       return;
     }
     _stopped = true;
+    _hasActiveSession = false;
     _publishState();
     await super.stop();
     await _sessionActivation;

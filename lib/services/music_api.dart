@@ -1,10 +1,37 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:http/http.dart' as http;
 import '../models/song.dart';
 import 'audio_inspector.dart';
 
+class SearchBatchResult {
+  const SearchBatchResult({
+    required this.songs,
+    this.restrictedSources = const {},
+  });
+
+  final List<Song> songs;
+  final Map<String, String> restrictedSources;
+}
+
 class MusicApi {
+  static final _verifiedAudio = <String, ({DateTime time, RealAudioInfo info})>{};
+  static final _preferredRecordingKeys = <String>{};
+
+  static void rememberPreferredRecording(Song song) => _preferredRecordingKeys.add(song.key);
+
+  /// Facts from an actual successful probe, without issuing another request.
+  static RealAudioInfo? verifiedAudioInfoFor(String url) {
+    final cached = _verifiedAudio[url];
+    if (cached == null) return null;
+    final age = DateTime.now().difference(cached.time);
+    if (age.isNegative || age > const Duration(minutes: 2)) {
+      _verifiedAudio.remove(url);
+      return null;
+    }
+    return cached.info;
+  }
   static bool _hasCatalogTier(Map item, List<String> keys) {
     for (final key in keys) {
       final value = item[key];
@@ -20,6 +47,49 @@ class MusicApi {
     if (_hasCatalogTier(item, ['l', 'lMusic', 'bMusic'])) return '128k 标准';
     return '音质待检测';
   }
+
+  static int _parseDurationSeconds(dynamic raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    final text = (raw ?? '').toString().trim();
+    if (text.isEmpty) return 0;
+    final direct = int.tryParse(text);
+    if (direct != null) return direct;
+    final cnMatch = RegExp(r'(?:(\d+)\s*分)?\s*(\d+)\s*秒').firstMatch(text);
+    if (cnMatch != null) {
+      final mins = int.tryParse(cnMatch.group(1) ?? '0') ?? 0;
+      final secs = int.tryParse(cnMatch.group(2) ?? '0') ?? 0;
+      return mins * 60 + secs;
+    }
+    final colonParts = text.split(':');
+    if (colonParts.length == 2) {
+      final m = int.tryParse(colonParts[0]) ?? 0;
+      final s = int.tryParse(colonParts[1]) ?? 0;
+      return m * 60 + s;
+    }
+    return 0;
+  }
+
+  static final _random = Random();
+
+  static String _qqSearchId() {
+    final t = (_random.nextInt(20) + 1) * 18014398509481984;
+    final n = _random.nextInt(4194304) * 4294967296;
+    final r = DateTime.now().millisecondsSinceEpoch % 86400000;
+    return '${t + n + r}';
+  }
+
+  static Map<String, Object> _qqCommonParams() => {
+    'cv': 13020508,
+    'v': 13020508,
+    'QIMEI36': '6c9d3cd110abca9b16311cee10001e717614',
+    'ct': '11',
+    'tmeAppID': 'qqmusic',
+    'format': 'json',
+    'inCharset': 'utf-8',
+    'outCharset': 'utf-8',
+    'uid': '3931641530',
+  };
 
   static String _qqQuality(Map item) {
     final file = item['file'];
@@ -54,17 +124,31 @@ class MusicApi {
     return true;
   }
 
-  /// 并发全网多主流音乐平台聚合搜索 (网易云 + QQ音乐 + 酷狗 + 酷我 + 咪咕 + 哔哩哔哩 + 汽水音乐)
-  static Future<List<Song>> searchAll(String keyword, {Set<String>? enabledSources}) async {
+  /// 并发全网多主流音乐平台聚合搜索（返回曲目与受限音源诊断）
+  static Future<SearchBatchResult> searchAllDetailed(
+    String keyword, {
+    Set<String>? enabledSources,
+  }) async {
     final sources = enabledSources ?? {'网易云', 'QQ音乐', '酷狗音乐', '酷我音乐', '咪咕音乐', '哔哩哔哩', '汽水音乐'};
     final futures = <Future<List<Song>>>[];
+    final restricted = <String, String>{};
+
     if (sources.contains('网易云')) futures.add(searchNetease(keyword));
     if (sources.contains('QQ音乐')) futures.add(searchQQ(keyword));
     if (sources.contains('酷狗音乐')) futures.add(searchKugou(keyword));
     if (sources.contains('酷我音乐')) futures.add(searchKuwo(keyword));
     if (sources.contains('咪咕音乐')) futures.add(searchMigu(keyword));
     if (sources.contains('哔哩哔哩')) futures.add(searchBilibili(keyword));
-    if (sources.contains('汽水音乐')) futures.add(searchSoda(keyword));
+    if (sources.contains('汽水音乐')) {
+      futures.add(
+        _searchSodaDetailed(keyword).then((result) {
+          if (result.riskBlocked) {
+            restricted['汽水音乐'] = '官方风控升级，接口返回空响应，暂无法匿名获取';
+          }
+          return result.songs;
+        }),
+      );
+    }
 
     final results = await Future.wait(futures);
     final allSongs = <Song>[];
@@ -77,14 +161,20 @@ class MusicApi {
       if (!a.isLossless && b.isLossless) return 1;
       return 0;
     });
-    return allSongs;
+    return SearchBatchResult(songs: allSongs, restrictedSources: restricted);
+  }
+
+  /// 并发全网多主流音乐平台聚合搜索 (网易云 + QQ音乐 + 酷狗 + 酷我 + 咪咕 + 哔哩哔哩 + 汽水音乐)
+  static Future<List<Song>> searchAll(String keyword, {Set<String>? enabledSources}) async {
+    final batch = await searchAllDetailed(keyword, enabledSources: enabledSources);
+    return batch.songs;
   }
 
   /// 酷我音乐搜索 (精准提取 N_MINFO 多档音质与体积，严格过滤下架和版权受限试听截断项)
   static Future<List<Song>> searchKuwo(String keyword) async {
     try {
       final url = Uri.parse(
-        'http://www.kuwo.cn/search/searchMusicBykeyWord?vipver=1&client=kt&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&mobi=1&issubtitle=1&show_copyright_off=0&pn=0&rn=25&all=${Uri.encodeComponent(keyword)}'
+        'https://www.kuwo.cn/search/searchMusicBykeyWord?vipver=1&client=kt&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&mobi=1&issubtitle=1&show_copyright_off=0&pn=0&rn=25&all=${Uri.encodeComponent(keyword)}'
       );
       final resp = await http.get(url, headers: _headers).timeout(const Duration(seconds: 10));
       if (resp.statusCode != 200) return [];
@@ -308,46 +398,103 @@ class MusicApi {
     }
   }
 
-  /// QQ 音乐搜索 (提取高质量真实音质规格与高保真专辑大图)
+  static String _stripEmTags(String value) =>
+      value.replaceAll(RegExp(r'</?em>'), '').trim();
+
+  static String _vkeysQQQualityLabel(String raw) {
+    final lower = raw.toLowerCase();
+    if (lower.contains('母带') || lower.contains('hi-res') || lower.contains('无损') || lower.contains('flac') || lower.contains('sq')) {
+      return 'FLAC 无损';
+    }
+    if (lower.contains('320') || lower.contains('hq') || lower.contains('极高')) {
+      return '320k 极高';
+    }
+    if (lower.contains('128') || lower.contains('标准') || lower.contains('普通')) {
+      return '128k 标准';
+    }
+    return '音质待检测';
+  }
+
+  /// QQ 音乐搜索 (新版移动 CGI 主线路 + Vkeys 搜索兜底)
   static Future<List<Song>> searchQQ(String keyword) async {
+    final musicuSongs = await _searchQQViaMusicu(keyword);
+    if (musicuSongs.isNotEmpty) return musicuSongs;
+    return _searchQQViaVkeys(keyword);
+  }
+
+  static Future<List<Song>> _searchQQViaMusicu(String keyword) async {
     try {
-      final url = Uri.parse(
-        'https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?g_tk=5381&uin=0&format=json&inCharset=utf-8&outCharset=utf-8&notice=0&platform=h5&needNewCode=1&w=${Uri.encodeComponent(keyword)}&zhidaqu=1&catZhida=1&t=0&flag=1&ie=utf-8&sem=1&aggr=0&perpage=25&n=25&p=1&remoteplace=txt.mqq.all'
-      );
-      final resp = await http.get(url, headers: {
-        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.38',
-        'Referer': 'https://m.y.qq.com/',
-      }).timeout(const Duration(seconds: 8));
+      final uri = Uri.parse('https://u.y.qq.com/cgi-bin/musicu.fcg');
+      final payload = jsonEncode({
+        'comm': _qqCommonParams(),
+        'req': {
+          'module': 'music.search.SearchCgiService',
+          'method': 'DoSearchForQQMusicMobile',
+          'param': {
+            'searchid': _qqSearchId(),
+            'query': keyword,
+            'search_type': 0,
+            'num_per_page': 25,
+            'page_num': 1,
+            'highlight': 0,
+            'grp': 1,
+          },
+        },
+      });
+      final resp = await http.post(
+        uri,
+        headers: {
+          'User-Agent': _headers['User-Agent']!,
+          'Referer': 'https://y.qq.com/',
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: payload,
+      ).timeout(const Duration(seconds: 8));
 
       if (resp.statusCode != 200) return [];
-      final data = jsonDecode(resp.body);
-      final list = (data['data']?['song']?['list'] as List?) ?? [];
+      final data = jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true));
+      if (data is! Map) return [];
+      final reqData = data['req'] ?? data['music.search.SearchCgiService.DoSearchForQQMusicMobile'];
+      final list = (reqData?['data']?['body']?['item_song'] as List?) ??
+          (data['data']?['song']?['list'] as List?) ??
+          [];
       final songs = <Song>[];
       for (final item in list) {
-        final mid = (item['songmid'] ?? '').toString();
+        if (item is! Map) continue;
+        final mid = (item['mid'] ?? item['songmid'] ?? '').toString();
         if (mid.isEmpty) continue;
-        final name = (item['songname'] ?? '未知歌曲').toString();
+        final rawName = (item['name'] ?? item['title'] ?? item['songname'] ?? '未知歌曲').toString();
+        final name = _stripEmTags(rawName);
         final singerList = (item['singer'] as List?) ?? [];
-        final artist = singerList.map((s) => s['name']?.toString() ?? '').where((s) => s.isNotEmpty).join(', ');
-        final album = (item['albumname'] ?? '').toString();
-        final albumMid = (item['albummid'] ?? '').toString();
-        final dur = int.tryParse((item['interval'] ?? 0).toString()) ?? 0;
+        final artist = singerList
+            .whereType<Map>()
+            .map((s) => _stripEmTags((s['name'] ?? s['title'] ?? '').toString()))
+            .where((s) => s.isNotEmpty)
+            .join(', ');
+        final albumMap = item['album'] is Map ? item['album'] as Map : null;
+        final album = _stripEmTags((albumMap?['name'] ?? albumMap?['title'] ?? item['albumname'] ?? '').toString());
+        var albumMid = (albumMap?['mid'] ?? item['albummid'] ?? '').toString();
+        if (albumMid.isEmpty) {
+          albumMid = (albumMap?['pmid'] ?? '').toString().split('_').first;
+        }
+        final dur = _parseDurationSeconds(item['interval']);
         final pic = albumMid.isNotEmpty
             ? 'https://y.gtimg.cn/music/photo_new/T002R300x300M000$albumMid.jpg'
             : '';
 
         if (!_isValidMusic(name, artist, dur)) continue;
 
-        final sizeFlac = int.tryParse((item['sizeflac'] ?? 0).toString()) ?? 0;
-        final size320 = int.tryParse((item['size320'] ?? 0).toString()) ?? 0;
-        final size128 = int.tryParse((item['size128'] ?? 0).toString()) ?? 0;
+        final file = item['file'] is Map ? item['file'] as Map : null;
+        final sizeFlac = int.tryParse('${item['sizeflac'] ?? file?['size_flac'] ?? 0}') ?? 0;
+        final size320 = int.tryParse('${item['size320'] ?? file?['size_320mp3'] ?? 0}') ?? 0;
+        final size128 = int.tryParse('${item['size128'] ?? file?['size_128mp3'] ?? 0}') ?? 0;
 
         final quality = _qqQuality(item);
         final isLossless = quality.contains('FLAC');
 
         songs.add(Song(
           id: mid,
-          name: name,
+          name: name.isEmpty ? '未知歌曲' : name,
           artist: artist.isEmpty ? '未知歌手' : artist,
           album: album,
           source: 'QQ音乐',
@@ -356,6 +503,57 @@ class MusicApi {
           durationSeconds: dur,
           coverUrl: pic,
           fileSizeBytes: sizeFlac > 0 ? sizeFlac : (size320 > 0 ? size320 : size128),
+        ));
+      }
+      return songs;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static Future<List<Song>> _searchQQViaVkeys(String keyword) async {
+    try {
+      final uri = Uri.https('api.vkeys.cn', '/v2/music/tencent/search/song', {
+        'word': keyword,
+        'num': '20',
+      });
+      final resp = await http.get(uri, headers: _headers).timeout(const Duration(seconds: 6));
+      if (resp.statusCode != 200) return [];
+      final json = jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true));
+      if (json is! Map || json['code'] != 200) return [];
+      final list = json['data'] as List? ?? [];
+      final songs = <Song>[];
+      for (final item in list) {
+        if (item is! Map) continue;
+        final mid = (item['mid'] ?? '').toString();
+        if (mid.isEmpty) continue;
+        final name = (item['song'] ?? '未知歌曲').toString().trim();
+        final singerList = item['singer_list'] as List?;
+        var artist = '';
+        if (singerList != null && singerList.isNotEmpty) {
+          artist = singerList
+              .whereType<Map>()
+              .map((s) => (s['name'] ?? '').toString().trim())
+              .where((s) => s.isNotEmpty)
+              .join(', ');
+        }
+        if (artist.isEmpty) artist = (item['singer'] ?? '').toString().trim();
+        final album = (item['album'] ?? '').toString().trim();
+        final pic = (item['cover'] ?? '').toString().trim();
+        final dur = _parseDurationSeconds(item['interval']);
+        if (!_isValidMusic(name, artist, dur)) continue;
+
+        final quality = _vkeysQQQualityLabel((item['quality'] ?? '').toString());
+        songs.add(Song(
+          id: mid,
+          name: name,
+          artist: artist.isEmpty ? '未知歌手' : artist,
+          album: album,
+          source: 'QQ音乐',
+          quality: quality,
+          isLossless: quality.contains('FLAC'),
+          durationSeconds: dur,
+          coverUrl: pic,
         ));
       }
       return songs;
@@ -492,7 +690,10 @@ class MusicApi {
   }
 
   /// 汽水音乐 (抖音/Soda Music) 搜索 (提取千万级抖音热歌、流行翻唱与纯正BGM)
-  static Future<List<Song>> searchSoda(String keyword) async {
+  static Future<List<Song>> searchSoda(String keyword) async =>
+      (await _searchSodaDetailed(keyword)).songs;
+
+  static Future<({List<Song> songs, bool riskBlocked})> _searchSodaDetailed(String keyword) async {
     try {
       final params = {
         'device_platform': 'android',
@@ -517,7 +718,11 @@ class MusicApi {
         'content-type': 'application/json; charset=UTF-8',
       }).timeout(const Duration(seconds: 8));
 
-      if (resp.statusCode != 200) return [];
+      if (resp.statusCode != 200) return (songs: <Song>[], riskBlocked: false);
+      if (resp.body.trim().isEmpty) {
+        // 汽水官方未带动态安全签名头时返回 HTTP 200 + 0 字节空响应体
+        return (songs: <Song>[], riskBlocked: true);
+      }
       final j = jsonDecode(resp.body);
       final groups = j['result_groups'] as List? ?? [];
       final songs = <Song>[];
@@ -589,9 +794,9 @@ class MusicApi {
           ));
         }
       }
-      return songs;
+      return (songs: songs, riskBlocked: false);
     } catch (_) {
-      return [];
+      return (songs: <Song>[], riskBlocked: false);
     }
   }
 
@@ -737,12 +942,15 @@ class MusicApi {
       final dur = info.durationSeconds > 0
           ? info.durationSeconds
           : (info.bitrateKbps > 0 && info.fileSizeBytes > 0 ? (info.fileSizeBytes * 8 / (info.bitrateKbps * 1000)).round() : 0);
-      final isTrialSnippet = (dur > 0 && dur <= 90) ||
+      final isTrialSnippet =
           (durationSeconds > 60 && dur > 0 && dur < durationSeconds * 0.75) ||
           (durationSeconds > 60 && dur <= 0 && info.fileSizeBytes > 0 && info.fileSizeBytes < 2.5 * 1024 * 1024);
       if (isTrialSnippet) {
         return null;
       }
+      _verifiedAudio.remove(url);
+      if (_verifiedAudio.length >= 128) _verifiedAudio.remove(_verifiedAudio.keys.first);
+      _verifiedAudio[url] = (time: DateTime.now(), info: info);
       return info;
     } catch (error) {
       if (error is HandshakeException) onTlsFailure?.call();
@@ -807,7 +1015,7 @@ class MusicApi {
       if (!_matchesResolvedQuality(info, level)) continue;
       song.audioUrl = url;
       song.audioUrlTimestamp = DateTime.now().millisecondsSinceEpoch;
-      song.audioUrlQuality = _sourceTargetQuality(level);
+      song.audioUrlQuality = requested;
       song.audioUrlSource = song.source;
       _applyAudioInfo(song, info);
       return url;
@@ -912,15 +1120,61 @@ class MusicApi {
     return null;
   }
 
+  static List<int> _qqVkeysQualityCodes(String tier, bool preferLossless) {
+    switch (tier) {
+      case 'hires':
+        return [11, 10];
+      case 'flac':
+        return [10];
+      case '320k':
+      case '256k':
+        return [8, 9, 4];
+      case '128k':
+        return [6, 4];
+      default:
+        return preferLossless ? [10, 8, 6] : [8, 9, 4, 6];
+    }
+  }
+
   static Future<String?> _resolveQQ(Song song, {bool preferLossless = true, String targetQuality = ''}) async {
     final tier = _sourceTargetQuality(targetQuality);
     final level = tier == '128k' ? '128' : tier == '256k' ? '256' : (preferLossless ? 'lossless' : '320');
-    // 1. Try vkeys API
+    final qCodes = _qqVkeysQualityCodes(tier, preferLossless);
+
+    // 1. Try vkeys V3 song/link API with explicit quality tier
+    for (final q in qCodes) {
+      try {
+        final v3Uri = Uri.https('api.vkeys.cn', '/music/tencent/song/link', {
+          'mid': song.id,
+          'quality': '$q',
+        });
+        final resp = await http.get(v3Uri, headers: _headers).timeout(const Duration(seconds: 4));
+        if (resp.statusCode == 200) {
+          final json = jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true));
+          if (json is Map && json['code'] == 0) {
+            final data = json['data'];
+            if (data is Map) {
+              final link = (data['url'] ?? '').toString();
+              final isPreview = link.contains('/RS0') || link.contains('RS02');
+              if (!isPreview && link.startsWith('http') && !link.contains('&redirect=1')) {
+                final checked = await _checkedAudioUrl(link, song, targetQuality);
+                if (checked != null) return checked;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback to vkeys V2 API
     try {
-      final vkeysUri = Uri.https('api.vkeys.cn', '/v2/music/tencent', {'mid': song.id});
+      final vkeysUri = Uri.https('api.vkeys.cn', '/v2/music/tencent', {
+        'mid': song.id,
+        'quality': '${qCodes.first}',
+      });
       final resp = await http.get(vkeysUri, headers: _headers).timeout(const Duration(seconds: 4));
       if (resp.statusCode == 200) {
-        final json = jsonDecode(resp.body);
+        final json = jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true));
         final data = json['data'];
         if (data is Map) {
           final quality = (data['quality'] ?? '').toString();
@@ -935,12 +1189,12 @@ class MusicApi {
       }
     } catch (_) {}
 
-    // 2. Try haitangw API
+    // 3. Fallback to haitangw API
     try {
       final haitangUri = Uri.https('musicapi.haitangw.net', '/kgqq/qq.php', {'id': song.id, 'level': level, 'type': 'json'});
       final resp = await http.get(haitangUri, headers: _headers).timeout(const Duration(seconds: 4));
       if (resp.statusCode == 200) {
-        final json = jsonDecode(resp.body);
+        final json = jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true));
         final data = json['data'];
         final link = data is Map ? data['url']?.toString() : null;
         if (link != null && link.startsWith('http') && !link.contains('&redirect=1') && !link.contains('/RS0')) {
@@ -954,10 +1208,26 @@ class MusicApi {
   }
 
   static Future<String?> _resolveKugou(Song song, {bool preferLossless = true, String targetQuality = ''}) async {
-    final hash = preferLossless ? (song.losslessId ?? song.id)
-        : {'320k', '256k'}.contains(_sourceTargetQuality(targetQuality)) ? (song.highQualityId ?? song.id) : song.id;
-    return _jsonAudioUrl(Uri.https('cocodownloader.markqq.com', '/api/url',
-        {'id': hash, 'provider': 'kugou'}), song, targetQuality, field: '', timeoutSeconds: 2);
+    final hashes = <String>{
+      if (preferLossless && song.losslessId != null && song.losslessId!.isNotEmpty) song.losslessId!,
+      if (!preferLossless &&
+          {'320k', '256k'}.contains(_sourceTargetQuality(targetQuality)) &&
+          song.highQualityId != null &&
+          song.highQualityId!.isNotEmpty)
+        song.highQualityId!,
+      song.id,
+    };
+    for (final hash in hashes) {
+      final url = await _jsonAudioUrl(
+        Uri.https('cocodownloader.markqq.com', '/api/url', {'id': hash, 'provider': 'kugou'}),
+        song,
+        targetQuality,
+        field: '',
+        timeoutSeconds: 2,
+      );
+      if (url != null) return url;
+    }
+    return null;
   }
 
   static Future<String?> _resolveSoda(Song song, {bool preferLossless = true, String targetQuality = ''}) async {
@@ -1084,8 +1354,8 @@ class MusicApi {
   }
 
   /// 换源先核对歌曲身份与版本，再校验实际音频；保持原目标档位。
-  static bool isSameRecording(Song original, Song candidate) {
-    Set<String> artists(String value) => value.toLowerCase().split(RegExp(r'[,;/、&+\s]+'))
+  static bool isSameRecording(Song original, Song candidate, {bool requireEvidence = false}) {
+    Set<String> artists(String value) => value.toLowerCase().split(RegExp(r'[,;/、&+]+'))
         .map((s) => s.trim()).where((s) => s.isNotEmpty && s != '未知歌手').toSet();
     final originalArtists = artists(original.artist);
     final candidateArtists = artists(candidate.artist);
@@ -1105,9 +1375,10 @@ class MusicApi {
     if (normTitle(original.name) != normTitle(candidate.name)) {
       return false;
     }
-    if (originalArtists.isNotEmpty && candidateArtists.isNotEmpty) {
-      final hasMatch = originalArtists.any((oa) => candidateArtists.any((ca) => ca.contains(oa) || oa.contains(ca)));
-      if (!hasMatch) return false;
+    if (originalArtists.isEmpty || candidateArtists.isEmpty ||
+        originalArtists.length != candidateArtists.length ||
+        !originalArtists.containsAll(candidateArtists)) {
+      return false;
     }
     if (original.isLive != candidate.isLive || original.isInstrumental != candidate.isInstrumental) {
       return false;
@@ -1115,11 +1386,24 @@ class MusicApi {
     for (final marker in ['remix', '翻唱', 'cover', '重制', '重录', '伴奏', 'acoustic', 'sped up', 'slowed']) {
       if (original.name.toLowerCase().contains(marker) != candidate.name.toLowerCase().contains(marker)) return false;
     }
+    String version(String title) => RegExp(r'[\(（\[【]([^\)）\]】]*)[\)）\]】]')
+        .allMatches(title.toLowerCase()).map((match) => match.group(1)!.replaceAll(RegExp(r'\s+'), ' ').trim()).join('|');
+    final originalVersion = version(original.name);
+    final candidateVersion = version(candidate.name);
+    final explicitVersion = original.isLive || original.isInstrumental ||
+        ['remix', '翻唱', 'cover', '重制', '重录', 'acoustic', 'sped up', 'slowed']
+            .any((marker) => original.name.toLowerCase().contains(marker));
+    if ((requireEvidence || explicitVersion) && originalVersion != candidateVersion) return false;
+    if ((requireEvidence || explicitVersion) &&
+        (original.durationSeconds <= 0 || candidate.durationSeconds <= 0)) {
+      return false;
+    }
     if (original.durationSeconds > 60 && candidate.durationSeconds > 0 && candidate.durationSeconds <= 90) {
       return false;
     }
     if (original.durationSeconds > 0 && candidate.durationSeconds > 0) {
-      if ((original.durationSeconds - candidate.durationSeconds).abs() > 25) { return false; }
+      final maxDifference = requireEvidence || explicitVersion ? 4 : 25;
+      if ((original.durationSeconds - candidate.durationSeconds).abs() > maxDifference) return false;
     }
     return true;
   }
@@ -1144,7 +1428,8 @@ class MusicApi {
           case '汽水音乐': candidates = await searchSoda(query);
           default: candidates = await searchBilibili(query);
         }
-        for (final candidate in candidates.where((s) => isSameRecording(song, s)).take(3)) {
+        for (final candidate in candidates.where((s) => isSameRecording(song, s,
+            requireEvidence: _preferredRecordingKeys.contains(song.key))).take(3)) {
           final levels = _resolutionLevels(requested, forPlayback);
           for (final level in levels) {
             final url = await _resolveSource(candidate, level, excludedUrls);
@@ -1202,6 +1487,109 @@ class MusicApi {
     return result.url;
   }
 
+  static String _normalizeAlternativeTitle(String input) {
+    final cleaned = Song.cleanTitle(input)
+        .replaceAll(RegExp(r'[《》〈〉「」『』]'), '')
+        .replaceAll(RegExp(r'[\s\-_·•~!?！？，。、：；,\.:;\''"]+'), '')
+        .toLowerCase();
+    return cleaned;
+  }
+
+  static bool _isAlternativeTitleMatch(Song target, Song candidate) {
+    final targetCore = _normalizeAlternativeTitle(target.name);
+    final candCore = _normalizeAlternativeTitle(candidate.name);
+    if (targetCore.isEmpty || candCore.isEmpty) return false;
+    if (candCore == targetCore) return true;
+    // 兼容部分平台不带括号的后缀，如 "童话镇 DJ版" / "童话镇 - 小野来了"
+    final rawCand = Song.cleanTitle(candidate.name)
+        .replaceAll(RegExp(r'[《》〈〉「」『』]'), '')
+        .trim()
+        .toLowerCase();
+    final rawTarget = Song.cleanTitle(target.name)
+        .replaceAll(RegExp(r'[《》〈〉「」『』]'), '')
+        .trim()
+        .toLowerCase();
+    if (rawTarget.isNotEmpty &&
+        (rawCand.startsWith('$rawTarget ') ||
+            rawCand.startsWith('$rawTarget-') ||
+            rawCand.startsWith('$rawTarget -'))) {
+      return true;
+    }
+    return false;
+  }
+
+  static Set<String> _splitAlternativeArtists(String artist) {
+    return artist
+        .split(RegExp(r'[,;/、&×xX\+]+'))
+        .map((part) => Song.cleanTitle(part).trim().toLowerCase())
+        .where((part) => part.isNotEmpty && part != '未知歌手')
+        .toSet();
+  }
+
+  static bool _isAlternativeArtistMatch(Song target, Song candidate) {
+    final targetParts = _splitAlternativeArtists(target.artist);
+    if (targetParts.isEmpty) return true;
+    if (Song.isArtistMatch(target.artist, candidate.artist)) return true;
+    final candParts = _splitAlternativeArtists(candidate.artist);
+    return targetParts.intersection(candParts).isNotEmpty;
+  }
+
+  static bool _hasVariantTag(String name) {
+    return RegExp(
+      r'(dj|remix|live|现场|伴奏|纯音乐|翻唱|加速|慢摇|降调|升调|版|0\.\d+x|1\.\d+x)',
+      caseSensitive: false,
+    ).hasMatch(name);
+  }
+
+  /// 过滤并排序全网换源候选：严格限定同名且同歌手，避免混入无关歌曲或其他歌手
+  static List<Song> filterAlternativeCandidates(
+    Song target,
+    Iterable<Song> rawCandidates,
+  ) {
+    final seen = <String>{};
+    final targetCleanArtist = Song.cleanTitle(target.artist).trim().toLowerCase();
+    final targetRawTitle = target.name.trim().toLowerCase();
+    final targetIsVariant = _hasVariantTag(target.name);
+    final candidates = <Song>[];
+
+    for (final s in rawCandidates) {
+      if (s.id == target.id && s.source == target.source) continue;
+      final dedupKey = '${s.source}::${s.id}';
+      if (!seen.add(dedupKey)) continue;
+      if (!_isAlternativeTitleMatch(target, s)) continue;
+      if (!_isAlternativeArtistMatch(target, s)) continue;
+      candidates.add(s);
+    }
+
+    int score(Song s) {
+      var pts = 0;
+      if (s.name.trim().toLowerCase() == targetRawTitle) pts += 40;
+      if (Song.cleanTitle(s.artist).trim().toLowerCase() == targetCleanArtist) {
+        pts += 30;
+      }
+      if (_hasVariantTag(s.name) == targetIsVariant) pts += 25;
+      pts += s.qualityRank * 5;
+      if (target.durationSeconds > 0 && s.durationSeconds > 0) {
+        final diff = (target.durationSeconds - s.durationSeconds).abs();
+        if (diff <= 5) {
+          pts += 10;
+        } else if (diff <= 15) {
+          pts += 5;
+        }
+      }
+      return pts;
+    }
+
+    candidates.sort((a, b) {
+      final scoreDiff = score(b).compareTo(score(a));
+      if (scoreDiff != 0) return scoreDiff;
+      final qualityDiff = b.qualityRank.compareTo(a.qualityRank);
+      if (qualityDiff != 0) return qualityDiff;
+      return 0;
+    });
+    return candidates;
+  }
+
   /// 全网跨源检索同名同歌手候选版本（供用户在下载失败时手动换源挑选）
   static Future<List<Song>> searchAlternatives(Song song) async {
     final cleanTitle = Song.cleanTitle(song.name);
@@ -1216,43 +1604,191 @@ class MusicApi {
       searchSoda(query),
     ];
     final allResults = await Future.wait(futures);
-    final candidates = <Song>[];
+    final rawCandidates = <Song>[];
     for (final list in allResults) {
-      for (final s in list) {
-        if (s.id == song.id && s.source == song.source) continue;
-        candidates.add(s);
-      }
+      rawCandidates.addAll(list);
     }
-    // 优先排前：无损或高码率优先
-    candidates.sort((a, b) {
-      if (a.isLossless && !b.isLossless) return -1;
-      if (!a.isLossless && b.isLossless) return 1;
-      return 0;
-    });
-    return candidates;
+    return filterAlternativeCandidates(song, rawCandidates);
   }
 
-  /// 抓取歌词并格式化为标准 LRC（支持双语翻译歌词）
-  static Future<String?> fetchLyric(Song song) async {
-    if (song.lyric != null && song.lyric!.isNotEmpty) return song.lyric;
+  static String _decodeLyricHtmlEntities(String raw) {
+    if (raw.isEmpty) return raw;
+    return raw
+        .replaceAll('&#10;', '\n')
+        .replaceAll('&#13;', '')
+        .replaceAll('&apos;', "'")
+        .replaceAll('&#39;', "'")
+        .replaceAll('&quot;', '"')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&amp;', '&');
+  }
 
-    if (song.source == '网易云') {
-      try {
-        final u = Uri.parse('https://music.163.com/api/song/lyric?id=${song.id}&lv=1&kv=1&tv=-1');
-        final r = await http.get(u, headers: _headers).timeout(const Duration(seconds: 6));
-        if (r.statusCode == 200) {
-          final j = jsonDecode(r.body);
-          final lrc = j['lrc']?['lyric']?.toString();
-          final tlyric = j['tlyric']?['lyric']?.toString();
-          if (lrc != null && lrc.isNotEmpty) {
+  static bool _isUsableLyric(String? lrc) {
+    if (lrc == null) return false;
+    final trimmed = lrc.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.contains('此歌曲为没有填词的纯音乐')) return false;
+    final hasTimestamp = RegExp(r'\[\d{1,3}:\d{2}').hasMatch(trimmed);
+    if (hasTimestamp) return true;
+    return trimmed.length >= 20;
+  }
+
+  static String _normalizeLyricMatchText(String text) {
+    return text
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\(\（\[\【].*?[\)\）\]\】]'), ' ')
+        .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), '')
+        .trim();
+  }
+
+  /// 对跨平台歌词候选做相关性打分，返回 < 0 表示明显不匹配应跳过
+  static int scoreLyricCandidate({
+    required String targetName,
+    required String targetArtist,
+    required String candidateName,
+    required String candidateArtist,
+  }) {
+    final tName = _normalizeLyricMatchText(targetName);
+    final cName = _normalizeLyricMatchText(candidateName);
+    if (tName.isEmpty || cName.isEmpty) return -100;
+
+    int score = 0;
+    if (cName == tName) {
+      score += 100;
+    } else if (cName.contains(tName) || tName.contains(cName)) {
+      final minLen = tName.length < cName.length ? tName.length : cName.length;
+      final maxLen = tName.length > cName.length ? tName.length : cName.length;
+      if (minLen * 2 < maxLen) {
+        score += 20;
+      } else {
+        score += 60;
+      }
+    } else {
+      // 标题完全无包含关系，拒绝误匹配（例如“嚣张”匹配到无关曲目）
+      return -100;
+    }
+
+    final tArtistNorm = _normalizeLyricMatchText(targetArtist);
+    final cArtistNorm = _normalizeLyricMatchText(candidateArtist);
+    if (tArtistNorm.isNotEmpty && cArtistNorm.isNotEmpty) {
+      final tTokens = targetArtist
+          .toLowerCase()
+          .split(RegExp(r'[/,&、，\s\(\（\)\）]+'))
+          .map(_normalizeLyricMatchText)
+          .where((s) => s.length >= 2)
+          .toList();
+      if (cArtistNorm == tArtistNorm) {
+        score += 80;
+      } else if (cArtistNorm.contains(tArtistNorm) ||
+          tArtistNorm.contains(cArtistNorm) ||
+          tTokens.any((tok) => cArtistNorm.contains(tok))) {
+        score += 55;
+      } else {
+        score -= 25;
+      }
+    }
+
+    // 惩罚 AI 翻唱、变速、DJ、片段、伴奏等非原版（除非目标曲名本身包含）
+    final rawTargetLower = targetName.toLowerCase();
+    final rawCandLower = candidateName.toLowerCase();
+    const noiseTokens = [
+      'ai',
+      'cover',
+      '翻唱',
+      '0.8x',
+      '0.9x',
+      '1.1x',
+      '1.2x',
+      'dj',
+      '伴奏',
+      '纯音乐',
+      '变速',
+      '升调',
+      '降调',
+      '片段',
+      '铃声',
+      '合唱版',
+      '女生版',
+      '男生版',
+    ];
+    for (final token in noiseTokens) {
+      if (rawCandLower.contains(token) && !rawTargetLower.contains(token)) {
+        score -= 45;
+      }
+    }
+    return score;
+  }
+
+  static Future<String?> _fetchQQLyricByMid(String songMid, Song song) async {
+    final mid = songMid.trim();
+    if (mid.isEmpty) return null;
+    try {
+      final u = Uri.parse(
+        'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg'
+        '?songmid=${Uri.encodeQueryComponent(mid)}&format=json&nobase64=1',
+      );
+      final r = await http.get(
+        u,
+        headers: {
+          'User-Agent': _headers['User-Agent']!,
+          'Referer': 'https://y.qq.com/',
+        },
+      ).timeout(const Duration(seconds: 6));
+      if (r.statusCode == 200) {
+        final body = utf8.decode(r.bodyBytes, allowMalformed: true);
+        final j = jsonDecode(body);
+        if (j is Map) {
+          final rawLrc = (j['lyric'] ?? '').toString();
+          final rawTrans = (j['trans'] ?? '').toString();
+          final lrc = _decodeLyricHtmlEntities(rawLrc);
+          final trans = _decodeLyricHtmlEntities(rawTrans);
+          if (_isUsableLyric(lrc)) {
             song.lyric = lrc;
-            if (tlyric != null && tlyric.isNotEmpty) {
-              song.transLyric = tlyric;
+            if (trans.trim().isNotEmpty) {
+              song.transLyric = trans;
             }
             return song.lyric;
           }
         }
-      } catch (_) {}
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<String?> _fetchNeteaseLyricById(String songId, Song song) async {
+    final id = songId.trim();
+    if (id.isEmpty) return null;
+    try {
+      final u = Uri.parse('https://music.163.com/api/song/lyric?id=$id&lv=1&kv=1&tv=-1');
+      final r = await http.get(u, headers: _headers).timeout(const Duration(seconds: 5));
+      if (r.statusCode == 200) {
+        final j = jsonDecode(r.body);
+        final lrc = j['lrc']?['lyric']?.toString();
+        final tlyric = j['tlyric']?['lyric']?.toString();
+        if (_isUsableLyric(lrc)) {
+          song.lyric = lrc;
+          if (tlyric != null && tlyric.trim().isNotEmpty) {
+            song.transLyric = tlyric;
+          }
+          return song.lyric;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// 抓取歌词并格式化为标准 LRC（支持双语翻译歌词）
+  static Future<String?> fetchLyric(Song song) async {
+    if (_isUsableLyric(song.lyric)) return song.lyric;
+
+    // 1. 优先使用歌曲原平台的原生歌词接口
+    if (song.source == '网易云') {
+      final lrc = await _fetchNeteaseLyricById(song.id, song);
+      if (lrc != null) return lrc;
+    } else if (song.source == 'QQ音乐') {
+      final lrc = await _fetchQQLyricByMid(song.id, song);
+      if (lrc != null) return lrc;
     } else if (song.source == '酷我音乐') {
       try {
         final u = Uri.parse('http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${song.id}');
@@ -1268,8 +1804,9 @@ class MusicApi {
             final txt = (item['lineLyric'] ?? '').toString();
             sb.writeln('[$m:$s]$txt');
           }
-          if (sb.isNotEmpty) {
-            song.lyric = sb.toString();
+          final built = sb.toString();
+          if (_isUsableLyric(built)) {
+            song.lyric = built;
             return song.lyric;
           }
         }
@@ -1286,7 +1823,7 @@ class MusicApi {
           if (lyricMap is Map && lyricMap['content'] != null) {
             final raw = lyricMap['content'].toString();
             final lrc = convertSodaLyricToLrc(raw);
-            if (lrc.isNotEmpty) {
+            if (_isUsableLyric(lrc)) {
               song.lyric = lrc;
               return lrc;
             }
@@ -1295,7 +1832,27 @@ class MusicApi {
       } catch (_) {}
     }
 
-    // 若原平台未拿到歌词或需要双语翻译，跨平台从网易云精准匹配歌词与翻译
+    // 2. 跨平台兜底 A：从 QQ音乐 搜索多条候选并按相关性打分拉取歌词
+    try {
+      final qqResults = await _searchQQViaMusicu('${song.name} ${song.artist}');
+      final rankedQQ = <(int, Song)>[];
+      for (final cand in qqResults) {
+        final s = scoreLyricCandidate(
+          targetName: song.name,
+          targetArtist: song.artist,
+          candidateName: cand.name,
+          candidateArtist: cand.artist,
+        );
+        if (s >= 0) rankedQQ.add((s, cand));
+      }
+      rankedQQ.sort((a, b) => b.$1.compareTo(a.$1));
+      for (final item in rankedQQ.take(4)) {
+        final lrc = await _fetchQQLyricByMid(item.$2.id, song);
+        if (lrc != null) return lrc;
+      }
+    } catch (_) {}
+
+    // 3. 跨平台兜底 B：从网易云搜索多条候选，过滤 AI/翻唱/变速后依次尝试有歌词的条目
     try {
       final query = '${song.name} ${song.artist}';
       final u = Uri.parse('https://music.163.com/api/cloudsearch/pc');
@@ -1305,27 +1862,36 @@ class MusicApi {
           ..._headers,
           'Content-Type': 'application/x-www-form-urlencoded',
         },
-        body: 's=${Uri.encodeComponent(query)}&type=1&offset=0&limit=1',
-      ).timeout(const Duration(seconds: 4));
+        body: 's=${Uri.encodeComponent(query)}&type=1&offset=0&limit=10',
+      ).timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200) {
         final j = jsonDecode(resp.body);
         final songs = j['result']?['songs'] as List? ?? [];
-        if (songs.isNotEmpty) {
-          final nid = songs.first['id'];
-          final lu = Uri.parse('https://music.163.com/api/song/lyric?id=$nid&lv=1&kv=1&tv=-1');
-          final lr = await http.get(lu, headers: _headers).timeout(const Duration(seconds: 4));
-          if (lr.statusCode == 200) {
-            final lj = jsonDecode(lr.body);
-            final lrc = lj['lrc']?['lyric']?.toString();
-            final tlyric = lj['tlyric']?['lyric']?.toString();
-            if (lrc != null && lrc.isNotEmpty) {
-              song.lyric = lrc;
-              if (tlyric != null && tlyric.isNotEmpty) {
-                song.transLyric = tlyric;
-              }
-              return song.lyric;
-            }
+        final rankedNe = <(int, String)>[];
+        for (final item in songs) {
+          if (item is! Map) continue;
+          final nid = (item['id'] ?? '').toString();
+          final cName = (item['name'] ?? '').toString();
+          final arList = (item['ar'] as List?) ?? [];
+          final cArtist = arList
+              .whereType<Map>()
+              .map((a) => (a['name'] ?? '').toString())
+              .where((s) => s.isNotEmpty)
+              .join(' / ');
+          final s = scoreLyricCandidate(
+            targetName: song.name,
+            targetArtist: song.artist,
+            candidateName: cName,
+            candidateArtist: cArtist,
+          );
+          if (s >= 0 && nid.isNotEmpty) {
+            rankedNe.add((s, nid));
           }
+        }
+        rankedNe.sort((a, b) => b.$1.compareTo(a.$1));
+        for (final item in rankedNe.take(5)) {
+          final lrc = await _fetchNeteaseLyricById(item.$2, song);
+          if (lrc != null) return lrc;
         }
       }
     } catch (_) {}
@@ -1392,22 +1958,37 @@ class MusicApi {
     return results;
   }
 
-  /// 获取全网实时热搜关键词（优先接入权威实时热搜API，失败自动降级到精选热词）
+  /// 获取全网实时热搜关键词（优先接入新版QQ实时热搜CGI，失败自动降级到精选热词）
   static Future<List<Map<String, dynamic>>> fetchHotKeywords() async {
     try {
-      final u = Uri.parse('https://c.y.qq.com/splcloud/fcgi-bin/gethotkey.fcg');
-      final r = await http.get(u, headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-        'Referer': 'https://y.qq.com/',
-      }).timeout(const Duration(seconds: 4));
+      final u = Uri.parse('https://u.y.qq.com/cgi-bin/musicu.fcg');
+      final payload = jsonEncode({
+        'comm': _qqCommonParams(),
+        'req': {
+          'module': 'music.musicsearch.HotkeyService',
+          'method': 'GetHotkeyForQQMusicMobile',
+          'param': {'search_id': _qqSearchId()},
+        },
+      });
+      final r = await http.post(
+        u,
+        headers: {
+          'User-Agent': _headers['User-Agent']!,
+          'Referer': 'https://y.qq.com/',
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: payload,
+      ).timeout(const Duration(seconds: 4));
       if (r.statusCode == 200) {
-        final j = jsonDecode(r.body);
-        final hotkeys = j['data']?['hotkey'] as List? ?? [];
-        if (hotkeys.isNotEmpty) {
+        final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+        final vec = j['req']?['data']?['vec_hotkey'] as List? ?? [];
+        if (vec.isNotEmpty) {
           final result = <Map<String, dynamic>>[];
-          for (int i = 0; i < hotkeys.length && i < 15; i++) {
-            final k = hotkeys[i]['k']?.toString().trim() ?? '';
-            if (k.isNotEmpty && !result.any((item) => item['name'] == k)) {
+          for (int i = 0; i < vec.length && i < 15; i++) {
+            final item = vec[i];
+            if (item is! Map) continue;
+            final k = (item['query'] ?? item['title'] ?? '').toString().trim();
+            if (k.isNotEmpty && !result.any((entry) => entry['name'] == k)) {
               result.add({
                 'name': k,
                 'hot': i < 3,

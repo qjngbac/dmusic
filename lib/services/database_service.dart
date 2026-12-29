@@ -2,12 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
+import '../models/library_backup.dart';
 import '../models/song.dart';
 import '../models/playlist.dart';
+import '../models/app_settings.dart';
 import '../models/search_preferences.dart';
+import 'artist_playlist_planner.dart';
 import 'audio_inspector.dart';
 import 'download_service.dart';
 import 'player_service.dart';
+
+typedef ExportedMusicFile = ({Song song, String path, int bytes});
 
 enum DownloadMatchStatus {
   notDownloaded, // 未下载
@@ -37,24 +42,38 @@ class DatabaseService {
   DatabaseService._internal();
 
   bool _initialized = false;
+  Future<void>? _initFuture;
   File? _dbFile;
+  int _playlistIdSeq = 0;
+  List<CustomPlaylist>? _artistClassificationSnapshot;
 
   static const List<String> defaultSources = ['网易云', 'QQ音乐', '酷狗音乐', '酷我音乐', '咪咕音乐', '哔哩哔哩', '汽水音乐'];
+  static const Map<String, String> unavailableSources = {
+    '汽水音乐': '官方签名风控升级，接口暂无法匿名获取',
+  };
+  static List<String> get availableSources =>
+      defaultSources.where((s) => !unavailableSources.containsKey(s)).toList(growable: false);
+
   final List<Song> _downloads = [];
   // Unreadable/uncertain old files keep their recovery metadata on disk.
   final List<Song> _unverifiedDownloads = [];
+  static const int _inspectorVersion = 3;
+  final Map<String, String> _verifiedFileFingerprints = {};
+  final Map<String, String> _unverifiedFileFingerprints = {};
   final List<Song> _favorites = [];
   final List<Song> _history = [];
   final List<String> _searchHistory = [];
   final List<CustomPlaylist> _playlists = [];
-  List<String> _enabledSources = List.from(defaultSources);
+  List<String> _enabledSources = List.from(availableSources);
   SearchPreferences _searchPreferences = SearchPreferences();
+  AppSettings _appSettings = const AppSettings();
 
   final _downloadsController = StreamController<List<Song>>.broadcast();
   final _favoritesController = StreamController<List<Song>>.broadcast();
   final _historyController = StreamController<List<Song>>.broadcast();
   final _searchHistoryController = StreamController<List<String>>.broadcast();
   final _playlistsController = StreamController<List<CustomPlaylist>>.broadcast();
+  final _appSettingsController = StreamController<AppSettings>.broadcast();
 
   List<Song> get downloads => List.unmodifiable(_downloads);
   List<Song> get favorites => List.unmodifiable(_favorites);
@@ -63,6 +82,9 @@ class DatabaseService {
   List<CustomPlaylist> get playlists => List.unmodifiable(_playlists);
   List<String> get enabledSources => List.unmodifiable(_enabledSources);
   SearchPreferences get searchPreferences => _searchPreferences;
+  AppSettings get appSettings => _appSettings;
+  Stream<AppSettings> get appSettingsStream => _appSettingsController.stream;
+  bool get canUndoArtistClassification => _artistClassificationSnapshot != null;
 
   Future<void> saveSearchPreferences(SearchPreferences preferences) async {
     await init();
@@ -70,11 +92,19 @@ class DatabaseService {
     await _persist(immediate: true);
   }
 
+  Future<void> saveAppSettings(AppSettings settings) async {
+    await init();
+    _appSettings = settings;
+    _appSettingsController.add(settings);
+    await _persist(immediate: true);
+  }
+
   Future<void> saveEnabledSources(List<String> sources) async {
-    if (sources.isEmpty) {
-      _enabledSources = List.from(defaultSources);
+    final valid = sources.where((s) => defaultSources.contains(s)).toList();
+    if (valid.isEmpty) {
+      _enabledSources = List.from(availableSources);
     } else {
-      _enabledSources = List.from(sources);
+      _enabledSources = valid;
     }
     await _persist();
   }
@@ -84,6 +114,106 @@ class DatabaseService {
   Stream<List<Song>> get historyStream => _historyController.stream;
   Stream<List<String>> get searchHistoryStream => _searchHistoryController.stream;
   Stream<List<CustomPlaylist>> get playlistsStream => _playlistsController.stream;
+
+  Future<String> exportLibraryBackup() async {
+    await init();
+    return LibraryBackup(
+      favorites: _favorites,
+      playlists: _playlists,
+    ).encode();
+  }
+
+  LibraryBackupPreview previewLibraryBackup(LibraryBackup backup) {
+    final favoriteKeys = _favorites.map((s) => s.key).toSet();
+    final existingById = {for (final p in _playlists) p.id: p};
+    var addedPlaylists = 0;
+    var mergedPlaylists = 0;
+    var addedSongs = 0;
+    for (final incoming in backup.playlists) {
+      final existing = existingById[incoming.id];
+      if (existing == null) {
+        addedPlaylists++;
+        addedSongs += incoming.songs.length;
+      } else {
+        final existingKeys = existing.songs.map((s) => s.key).toSet();
+        addedSongs += incoming.songs.where((s) => existingKeys.add(s.key)).length;
+        mergedPlaylists++;
+      }
+    }
+    return LibraryBackupPreview(
+      newFavorites: backup.favorites.where((s) => favoriteKeys.add(s.key)).length,
+      newPlaylists: addedPlaylists,
+      mergedPlaylists: mergedPlaylists,
+      newPlaylistSongs: addedSongs,
+    );
+  }
+
+  Future<void> _backupImportQueue = Future<void>.value();
+
+  Future<void> importLibraryBackup(LibraryBackup backup) {
+    // Re-parse a portable snapshot: callers cannot import paths or transient URLs.
+    final portable = LibraryBackup.decode(backup.encode());
+    final result = _backupImportQueue.catchError((Object _) {}).then((_) async {
+      await init();
+      if (_hasLoadFailure) throw StateError('音乐库读取失败，原文件已保留，不能恢复');
+      final addedFavorites = <Song>[];
+      final addedPlaylists = <CustomPlaylist>[];
+      final additions = <CustomPlaylist, List<Song>>{};
+      final addedExcludedKeys = <CustomPlaylist, Set<String>>{};
+      final previousArtistKeys = <CustomPlaylist, String?>{};
+      final keys = _favorites.map((s) => s.key).toSet();
+      for (final song in portable.favorites) {
+        if (keys.add(song.key)) addedFavorites.add(song);
+      }
+      _favorites.addAll(addedFavorites);
+      for (final incoming in portable.playlists) {
+        final index = _playlists.indexWhere((p) => p.id == incoming.id);
+        if (index < 0) {
+          _playlists.add(incoming);
+          addedPlaylists.add(incoming);
+        } else {
+          final existing = _playlists[index];
+          final songKeys = existing.songs.map((s) => s.key).toSet();
+          final songs = incoming.songs.where((s) => songKeys.add(s.key)).toList();
+          additions[existing] = songs;
+          existing.songs.addAll(songs);
+          if ((existing.artistKey == null || existing.artistKey!.trim().isEmpty) &&
+              incoming.artistKey != null &&
+              incoming.artistKey!.trim().isNotEmpty) {
+            previousArtistKeys[existing] = existing.artistKey;
+            existing.artistKey = incoming.artistKey!.trim();
+          }
+          final newExcluded = incoming.excludedSongKeys
+              .where((k) => !existing.excludedSongKeys.contains(k))
+              .toSet();
+          if (newExcluded.isNotEmpty) {
+            addedExcludedKeys[existing] = newExcluded;
+            existing.excludedSongKeys.addAll(newExcluded);
+          }
+        }
+      }
+      try {
+        await _persist(immediate: true);
+      } catch (_) {
+        _favorites.removeWhere((s) => addedFavorites.any((added) => identical(s, added)));
+        _playlists.removeWhere((p) => addedPlaylists.any((added) => identical(p, added)));
+        for (final entry in additions.entries) {
+          entry.key.songs.removeWhere((s) => entry.value.any((added) => identical(s, added)));
+        }
+        for (final entry in previousArtistKeys.entries) {
+          entry.key.artistKey = entry.value;
+        }
+        for (final entry in addedExcludedKeys.entries) {
+          entry.key.excludedSongKeys.removeAll(entry.value);
+        }
+        rethrow;
+      }
+      _favoritesController.add(List.from(_favorites));
+      _playlistsController.add(List.from(_playlists));
+    });
+    _backupImportQueue = result;
+    return result;
+  }
 
   /// 检查歌曲在已下载曲库中的匹配状态（智能区分完全匹配、同名异版与音质升级状态）
   DownloadMatchResult checkDownloadStatus(Song song, [List<Song>? list]) {
@@ -147,7 +277,7 @@ class DatabaseService {
   bool _hasLoadFailure = false;
   bool _loadedFromBackup = false;
   Timer? _debounceTimer;
-  Future<void> _persistQueue = Future<void>.value();
+  Future<void>? _persistQueue;
 
   Future<String?> _readValidLibrary(File file) async {
     try {
@@ -174,8 +304,150 @@ class DatabaseService {
     }
   }
 
-  Future<void> init() async {
+  static String _fileFingerprint(FileStat stat) =>
+      '${stat.size}:${stat.modified.millisecondsSinceEpoch}';
+
+  Future<void> _verifyPendingDownloadsInBackground(
+    List<(Song, String)> pending,
+  ) async {
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    var changedDownloads = false;
+    var changedFingerprints = false;
+    for (final entry in pending) {
+      await Future<void>.delayed(Duration.zero);
+      final song = entry.$1;
+      final expectedFingerprint = entry.$2;
+      final path = song.localFilePath;
+      if (path == null || path.isEmpty) continue;
+      final idx = _downloads.indexWhere(
+        (current) => current.key == song.key && current.localFilePath == path,
+      );
+      if (idx == -1) continue;
+      final current = _downloads[idx];
+      try {
+        final file = File(path);
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.notFound) continue;
+        final fingerprint = _fileFingerprint(stat);
+        if (fingerprint != expectedFingerprint) continue;
+        final info = await AudioInspector.inspect(
+          file,
+          durationSeconds: current.durationSeconds,
+        );
+        final currentIdx = _downloads.indexWhere(
+          (item) => item.key == current.key && item.localFilePath == path,
+        );
+        if (currentIdx == -1) continue;
+        if (info.isValid &&
+            (info.matchesDuration(current.durationSeconds) ||
+                info.isCompleteLocalTrack)) {
+          _verifiedFileFingerprints[path] = fingerprint;
+          _unverifiedFileFingerprints.remove(path);
+          changedFingerprints = true;
+          final updated = current.copyWith(
+            quality: Song.cleanQuality(
+              info.qualityLabel.isNotEmpty ? info.qualityLabel : current.quality,
+            ),
+            isLossless: info.isLossless,
+            durationSeconds: info.durationSeconds > 0
+                ? info.durationSeconds
+                : current.durationSeconds,
+            fileSizeBytes: info.fileSizeBytes > 0
+                ? info.fileSizeBytes
+                : current.fileSizeBytes,
+            size: info.fileSizeBytes > 0 ? info.sizeMb : current.size,
+          );
+          if (updated.quality != current.quality ||
+              updated.isLossless != current.isLossless ||
+              updated.durationSeconds != current.durationSeconds ||
+              updated.fileSizeBytes != current.fileSizeBytes ||
+              updated.size != current.size) {
+            _downloads[currentIdx] = updated;
+            changedDownloads = true;
+          }
+        } else {
+          _verifiedFileFingerprints.remove(path);
+          _unverifiedFileFingerprints[path] = fingerprint;
+          _downloads.removeAt(currentIdx);
+          if (!_unverifiedDownloads.any((s) => s.key == current.key)) {
+            _unverifiedDownloads.add(current);
+          }
+          changedDownloads = true;
+          changedFingerprints = true;
+        }
+      } catch (_) {}
+    }
+    if (changedDownloads) {
+      _downloadsController.add(List.from(_downloads));
+    }
+    if (changedDownloads || changedFingerprints) {
+      unawaited(_persist());
+    }
+  }
+
+  Future<void> _recheckUnverifiedInBackground(
+    List<(Song, String)> items,
+  ) async {
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    var promotedAny = false;
+    var changedFingerprints = false;
+    for (final (song, fingerprint) in items) {
+      final path = song.localFilePath;
+      if (path == null || path.isEmpty) continue;
+      if (_downloads.any((d) => d.key == song.key)) continue;
+      try {
+        final file = File(path);
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.notFound) continue;
+        final info = await AudioInspector.inspect(
+          file,
+          durationSeconds: song.durationSeconds,
+        );
+        if (info.isValid &&
+            (info.matchesDuration(song.durationSeconds) ||
+                info.isCompleteLocalTrack)) {
+          _verifiedFileFingerprints[path] = fingerprint;
+          _unverifiedFileFingerprints.remove(path);
+          _unverifiedDownloads.removeWhere((s) => s.key == song.key);
+          _downloads.add(song.copyWith(
+            quality: Song.cleanQuality(
+              info.qualityLabel.isNotEmpty ? info.qualityLabel : song.quality,
+            ),
+            isLossless: info.isLossless,
+            durationSeconds: info.durationSeconds > 0
+                ? info.durationSeconds
+                : song.durationSeconds,
+            fileSizeBytes: info.fileSizeBytes > 0
+                ? info.fileSizeBytes
+                : song.fileSizeBytes,
+            size: info.fileSizeBytes > 0 ? info.sizeMb : song.size,
+          ));
+          promotedAny = true;
+          changedFingerprints = true;
+        }
+      } catch (_) {}
+    }
+    if (promotedAny) {
+      _downloadsController.add(List.from(_downloads));
+    }
+    if (promotedAny || changedFingerprints) {
+      unawaited(_persist());
+    }
+  }
+
+  Future<void> init() {
+    if (_initialized) return Future<void>.value();
+    return _initFuture ??= _initInternal().whenComplete(() {
+      _initFuture = null;
+    });
+  }
+
+  Future<void> _initInternal() async {
     if (_initialized) return;
+    final pendingBackgroundVerify = <(Song, String)>[];
+    final pendingUnverifiedRecheck = <(Song, String)>[];
+    var verifiedNewFingerprints = false;
+    var removedDuplicates = false;
     try {
       final appDir = await getApplicationDocumentsDirectory();
       _dbFile = File('${appDir.path}/dmusic_library.json');
@@ -198,71 +470,272 @@ class DatabaseService {
         if (decoded is Map) {
           final data = Map<String, dynamic>.from(decoded);
           _searchPreferences = SearchPreferences.fromJson(data['searchPreferences']);
+          _appSettings = AppSettings.fromJson(data['appSettings']);
+          _verifiedFileFingerprints.clear();
+          if (data['verifiedFileFingerprints'] is Map) {
+            final rawMap = data['verifiedFileFingerprints'] as Map;
+            for (final entry in rawMap.entries) {
+              if (entry.key != null && entry.value != null) {
+                _verifiedFileFingerprints[entry.key.toString()] =
+                    entry.value.toString();
+              }
+            }
+          }
+          final savedInspectorVersion =
+              (data['inspectorVersion'] as num?)?.toInt() ?? 0;
+          final inspectorUpgraded = savedInspectorVersion < _inspectorVersion;
+          if (inspectorUpgraded) {
+            verifiedNewFingerprints = true;
+          }
+          _unverifiedFileFingerprints.clear();
+          if (data['unverifiedFileFingerprints'] is Map) {
+            final rawMap = data['unverifiedFileFingerprints'] as Map;
+            for (final entry in rawMap.entries) {
+              if (entry.key != null && entry.value != null) {
+                _unverifiedFileFingerprints[entry.key.toString()] =
+                    entry.value.toString();
+              }
+            }
+          }
           if (data['downloads'] is List) {
             _downloads.clear();
             _unverifiedDownloads.clear();
+            final seenDownloadKeys = <String>{};
             for (final item in data['downloads']) {
               if (item is Map) {
                 try {
                   final song = Song.fromJson(Map<String, dynamic>.from(item));
-                  _downloads.add(song);
+                  if (!seenDownloadKeys.add(song.key)) {
+                    removedDuplicates = true;
+                    continue;
+                  }
+                  final path = song.localFilePath;
+                  if (path == null || path.isEmpty) {
+                    _downloads.add(song);
+                    continue;
+                  }
+                  final file = File(path);
+                  final stat = await file.stat();
+                  if (stat.type == FileSystemEntityType.notFound) {
+                    _downloads.add(song);
+                    continue;
+                  }
+                  final fingerprint = _fileFingerprint(stat);
+                  if (_verifiedFileFingerprints[path] == fingerprint &&
+                      song.fileSizeBytes > 0 &&
+                      song.fileSizeBytes == stat.size) {
+                    _downloads.add(song);
+                    if (song.quality == 'MP4 视频容器') {
+                      pendingBackgroundVerify.add((song, fingerprint));
+                    }
+                    continue;
+                  }
+                  if (_unverifiedFileFingerprints[path] == fingerprint) {
+                    // 已知未通过校验的文件绝不在启动首帧前同步全量扫描，避免阻塞开屏；
+                    // 仅当校验器升级后才在后台静默复检。
+                    _unverifiedDownloads.add(song);
+                    if (inspectorUpgraded) {
+                      pendingUnverifiedRecheck.add((song, fingerprint));
+                    }
+                    continue;
+                  }
+                  final hasMeasuredMeta =
+                      song.fileSizeBytes > 0 &&
+                      song.fileSizeBytes == stat.size &&
+                      song.durationSeconds > 0 &&
+                      song.quality.isNotEmpty;
+                  if ((hasMeasuredMeta || stat.size > 2 * 1024 * 1024) &&
+                      AudioInspector.isQuickValidAudioFile(file)) {
+                    _downloads.add(song);
+                    pendingBackgroundVerify.add((song, fingerprint));
+                    continue;
+                  }
+                  final info = await AudioInspector.inspect(
+                    file,
+                    durationSeconds: song.durationSeconds,
+                  );
+                  if (info.isValid &&
+                      (info.matchesDuration(song.durationSeconds) ||
+                          info.isCompleteLocalTrack)) {
+                    _verifiedFileFingerprints[path] = fingerprint;
+                    _unverifiedFileFingerprints.remove(path);
+                    verifiedNewFingerprints = true;
+                    _downloads.add(song.copyWith(
+                      quality: Song.cleanQuality(
+                        info.qualityLabel.isNotEmpty ? info.qualityLabel : song.quality,
+                      ),
+                      isLossless: info.isLossless,
+                      durationSeconds: info.durationSeconds > 0
+                          ? info.durationSeconds
+                          : song.durationSeconds,
+                      fileSizeBytes: info.fileSizeBytes > 0
+                          ? info.fileSizeBytes
+                          : song.fileSizeBytes,
+                      size: info.fileSizeBytes > 0 ? info.sizeMb : song.size,
+                    ));
+                  } else {
+                    _verifiedFileFingerprints.remove(path);
+                    if (_unverifiedFileFingerprints[path] != fingerprint) {
+                      _unverifiedFileFingerprints[path] = fingerprint;
+                      verifiedNewFingerprints = true;
+                    }
+                    _unverifiedDownloads.add(song);
+                  }
                 } catch (_) {}
               }
             }
           }
           if (data['favorites'] is List) {
             _favorites.clear();
+            final seenFavoriteKeys = <String>{};
             for (final item in data['favorites']) {
               if (item is Map) {
                 try {
-                  _favorites.add(Song.fromJson(Map<String, dynamic>.from(item)));
+                  final song = Song.fromJson(Map<String, dynamic>.from(item));
+                  if (seenFavoriteKeys.add(song.key)) {
+                    _favorites.add(song);
+                  } else {
+                    removedDuplicates = true;
+                  }
                 } catch (_) {}
               }
             }
           }
           if (data['history'] is List) {
             _history.clear();
+            final seenHistoryKeys = <String>{};
             for (final item in data['history']) {
               if (item is Map) {
                 try {
-                  _history.add(Song.fromJson(Map<String, dynamic>.from(item)));
+                  final song = Song.fromJson(Map<String, dynamic>.from(item));
+                  if (seenHistoryKeys.add(song.key)) {
+                    _history.add(song);
+                  } else {
+                    removedDuplicates = true;
+                  }
                 } catch (_) {}
               }
             }
           }
           if (data['searchHistory'] is List) {
             _searchHistory.clear();
+            final seenSearch = <String>{};
             for (final item in data['searchHistory']) {
               if (item != null) {
-                _searchHistory.add(item.toString());
+                final kw = item.toString();
+                if (seenSearch.add(kw)) {
+                  _searchHistory.add(kw);
+                } else {
+                  removedDuplicates = true;
+                }
               }
             }
           }
           if (data['playlists'] is List) {
             _playlists.clear();
+            final seenPlaylistIds = <String>{};
             for (final item in data['playlists']) {
               if (item is Map) {
                 try {
-                  _playlists.add(CustomPlaylist.fromJson(Map<String, dynamic>.from(item)));
+                  final pl = CustomPlaylist.fromJson(Map<String, dynamic>.from(item));
+                  if (seenPlaylistIds.add(pl.id)) {
+                    _playlists.add(pl);
+                  } else {
+                    removedDuplicates = true;
+                  }
                 } catch (_) {}
               }
             }
           }
           if (data['enabledSources'] is List) {
             try {
-              final loaded = (data['enabledSources'] as List).map((e) => e.toString()).toList();
+              final loaded = (data['enabledSources'] as List)
+                  .map((e) => e.toString())
+                  .where((s) => defaultSources.contains(s))
+                  .toList();
               if (loaded.isNotEmpty) {
                 _enabledSources = loaded;
-                if (!_enabledSources.contains('汽水音乐') && _enabledSources.length >= 6) {
-                  _enabledSources.add('汽水音乐');
-                }
+              } else {
+                _enabledSources = List.from(availableSources);
               }
             } catch (_) {}
           }
         }
       }
+      var recoveredFromBak = false;
+      if (!_hasLoadFailure &&
+          !_loadedFromBackup &&
+          (removedDuplicates || _playlists.isEmpty) &&
+          backupExists) {
+        final bakRaw = await _readValidLibrary(bakFile);
+        if (bakRaw != null && bakRaw.isNotEmpty) {
+          try {
+            final bakDecoded = jsonDecode(bakRaw);
+            if (bakDecoded is Map) {
+              if (_playlists.isEmpty && bakDecoded['playlists'] is List) {
+                final seenIds = <String>{};
+                for (final item in bakDecoded['playlists'] as List) {
+                  if (item is Map) {
+                    try {
+                      final pl = CustomPlaylist.fromJson(
+                        Map<String, dynamic>.from(item),
+                      );
+                      if (seenIds.add(pl.id)) {
+                        _playlists.add(pl);
+                        recoveredFromBak = true;
+                      }
+                    } catch (_) {}
+                  }
+                }
+              }
+              if (_favorites.isEmpty && bakDecoded['favorites'] is List) {
+                final seenKeys = <String>{};
+                for (final item in bakDecoded['favorites'] as List) {
+                  if (item is Map) {
+                    try {
+                      final s = Song.fromJson(Map<String, dynamic>.from(item));
+                      if (seenKeys.add(s.key)) {
+                        _favorites.add(s);
+                        recoveredFromBak = true;
+                      }
+                    } catch (_) {}
+                  }
+                }
+              }
+              if (_history.isEmpty && bakDecoded['history'] is List) {
+                final seenKeys = <String>{};
+                for (final item in bakDecoded['history'] as List) {
+                  if (item is Map) {
+                    try {
+                      final s = Song.fromJson(Map<String, dynamic>.from(item));
+                      if (seenKeys.add(s.key)) {
+                        _history.add(s);
+                        recoveredFromBak = true;
+                      }
+                    } catch (_) {}
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      }
       _initialized = true;
       _notifyAll();
+      if ((removedDuplicates || recoveredFromBak) &&
+          !_hasLoadFailure &&
+          !_loadedFromBackup) {
+        unawaited(_persist(immediate: true));
+      }
+      if (pendingBackgroundVerify.isNotEmpty) {
+        unawaited(_verifyPendingDownloadsInBackground(pendingBackgroundVerify));
+      }
+      if (pendingUnverifiedRecheck.isNotEmpty) {
+        unawaited(_recheckUnverifiedInBackground(pendingUnverifiedRecheck));
+      }
+      if (verifiedNewFingerprints && !_hasLoadFailure && !_loadedFromBackup) {
+        unawaited(_persist());
+      }
     } catch (_) {
       // 读取失败时保留原文件，禁止以不完整的内存状态覆盖它。
       _hasLoadFailure = true;
@@ -294,8 +767,21 @@ class DatabaseService {
   }
 
   Future<void> _doPersist() {
-    _persistQueue = _persistQueue.catchError((Object _) {}).then((_) => _writeLibrary());
-    return _persistQueue;
+    final prev = _persistQueue;
+    final next = (prev == null
+            ? Future<void>.value()
+            : prev.catchError((Object _) {}))
+        .then((_) => _writeLibrary());
+    _persistQueue = next;
+    next.then<void>(
+      (_) {
+        if (identical(_persistQueue, next)) _persistQueue = null;
+      },
+      onError: (_) {
+        if (identical(_persistQueue, next)) _persistQueue = null;
+      },
+    );
+    return next;
   }
 
   Future<void> _writeLibrary() async {
@@ -314,6 +800,20 @@ class DatabaseService {
       'playlists': _playlists.map((p) => p.toJson()).toList(),
       'enabledSources': _enabledSources,
       'searchPreferences': _searchPreferences.toJson(),
+      'appSettings': _appSettings.toJson(),
+      'verifiedFileFingerprints': {
+        for (final s in _downloads)
+          if (s.localFilePath != null &&
+              _verifiedFileFingerprints.containsKey(s.localFilePath))
+            s.localFilePath!: _verifiedFileFingerprints[s.localFilePath!]!,
+      },
+      'inspectorVersion': _inspectorVersion,
+      'unverifiedFileFingerprints': {
+        for (final s in _unverifiedDownloads)
+          if (s.localFilePath != null &&
+              _unverifiedFileFingerprints.containsKey(s.localFilePath))
+            s.localFilePath!: _unverifiedFileFingerprints[s.localFilePath!]!,
+      },
     };
     final jsonStr = jsonEncode(map);
     final tmpFile = File('${_dbFile!.path}.tmp');
@@ -369,6 +869,16 @@ class DatabaseService {
     final inserted = <Song>[];
     for (final song in songs) {
       if (_downloads.any((current) => current.key == song.key)) continue;
+      final path = song.localFilePath;
+      if (path != null && path.isNotEmpty) {
+        try {
+          final stat = await File(path).stat();
+          if (stat.type != FileSystemEntityType.notFound) {
+            _verifiedFileFingerprints[path] = _fileFingerprint(stat);
+            _unverifiedFileFingerprints.remove(path);
+          }
+        } catch (_) {}
+      }
       _downloads.add(song);
       inserted.add(song);
     }
@@ -435,6 +945,12 @@ class DatabaseService {
     // 替换同一来源的歌曲记录；其他版本和旧音频文件保留，删除须由用户明确操作。
     checkCurrent();
     final previous = _downloads.where((s) => s.key == song.key).toList();
+    try {
+      final finalStat = await finalFile.stat();
+      if (finalStat.type != FileSystemEntityType.notFound) {
+        _verifiedFileFingerprints[finalFile.path] = _fileFingerprint(finalStat);
+      }
+    } catch (_) {}
     _downloads.removeWhere((s) => s.key == song.key);
     _downloads.insert(0, downloadedSong);
     try {
@@ -456,6 +972,73 @@ class DatabaseService {
     _downloadsController.add(List.from(_downloads));
     _unverifiedDownloads.removeWhere((existing) => existing.key == song.key);
     return downloadedSong;
+  }
+
+  /// 检查歌曲是否已有可用的本地歌词路径（优先记录的 lrcPath，其次检查同目录同名 .lrc 文件）
+  static String? resolveExistingLocalLyricPath(Song song) {
+    final recorded = song.lrcPath?.trim();
+    if (recorded != null && recorded.isNotEmpty) {
+      return recorded;
+    }
+    final audioPath = song.localFilePath?.trim();
+    if (audioPath != null && audioPath.isNotEmpty) {
+      final dotIdx = audioPath.lastIndexOf('.');
+      final sepIdx = audioPath.lastIndexOf(RegExp(r'[/\\]'));
+      if (dotIdx > sepIdx) {
+        final siblingPath = '${audioPath.substring(0, dotIdx)}.lrc';
+        if (File(siblingPath).existsSync()) {
+          return siblingPath;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 将在线补全或本地发现的 .lrc 路径回写到曲库与歌单记录中
+  Future<void> updateSongLyricPath(String songKey, String lrcPath) async {
+    final normalizedPath = lrcPath.trim();
+    if (normalizedPath.isEmpty) return;
+    await init();
+    bool downloadsChanged = false;
+    bool favoritesChanged = false;
+    bool historyChanged = false;
+    bool playlistsChanged = false;
+
+    for (int i = 0; i < _downloads.length; i++) {
+      if (_downloads[i].key == songKey && _downloads[i].lrcPath != normalizedPath) {
+        _downloads[i] = _downloads[i].copyWith(lrcPath: normalizedPath);
+        downloadsChanged = true;
+      }
+    }
+    for (int i = 0; i < _favorites.length; i++) {
+      if (_favorites[i].key == songKey && _favorites[i].lrcPath != normalizedPath) {
+        _favorites[i] = _favorites[i].copyWith(lrcPath: normalizedPath);
+        favoritesChanged = true;
+      }
+    }
+    for (int i = 0; i < _history.length; i++) {
+      if (_history[i].key == songKey && _history[i].lrcPath != normalizedPath) {
+        _history[i] = _history[i].copyWith(lrcPath: normalizedPath);
+        historyChanged = true;
+      }
+    }
+    for (final pl in _playlists) {
+      for (int i = 0; i < pl.songs.length; i++) {
+        if (pl.songs[i].key == songKey && pl.songs[i].lrcPath != normalizedPath) {
+          pl.songs[i] = pl.songs[i].copyWith(lrcPath: normalizedPath);
+          playlistsChanged = true;
+        }
+      }
+    }
+
+    if (!downloadsChanged && !favoritesChanged && !historyChanged && !playlistsChanged) {
+      return;
+    }
+    await _persist();
+    if (downloadsChanged) _downloadsController.add(List.from(_downloads));
+    if (favoritesChanged) _favoritesController.add(List.from(_favorites));
+    if (historyChanged) _historyController.add(List.from(_history));
+    if (playlistsChanged) _playlistsController.add(List.from(_playlists));
   }
 
   /// 批量删除已下载曲目 (物理删除音频文件与歌词文件，并更新数据库)
@@ -657,10 +1240,19 @@ class DatabaseService {
 
   // ==================== 自定义歌单管理 ====================
 
+  String _nextPlaylistId() {
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    var candidate = 'pl_${ts}_${++_playlistIdSeq}';
+    while (_playlists.any((p) => p.id == candidate)) {
+      candidate = 'pl_${ts}_${++_playlistIdSeq}';
+    }
+    return candidate;
+  }
+
   Future<CustomPlaylist> createPlaylist(String name) async {
     await init();
     final pl = CustomPlaylist(
-      id: 'pl_${DateTime.now().millisecondsSinceEpoch}',
+      id: _nextPlaylistId(),
       name: name.trim().isEmpty ? '新建歌单' : name.trim(),
       createTime: DateTime.now(),
       songs: [],
@@ -696,6 +1288,7 @@ class DatabaseService {
     if (pl.songs.any((s) => s.id == song.id && s.source == song.source)) {
       return false; // 已在歌单中
     }
+    pl.excludedSongKeys.remove(song.key);
     pl.songs.insert(0, song);
     await _persist();
     _playlistsController.add(List.from(_playlists));
@@ -706,7 +1299,15 @@ class DatabaseService {
     await init();
     final idx = _playlists.indexWhere((p) => p.id == playlistId);
     if (idx != -1) {
-      _playlists[idx].songs.removeWhere((s) => s.key == songIdOrKey || s.id == songIdOrKey);
+      final pl = _playlists[idx];
+      if (pl.isArtistPlaylist) {
+        for (final s in pl.songs) {
+          if (s.key == songIdOrKey || s.id == songIdOrKey) {
+            pl.excludedSongKeys.add(s.key);
+          }
+        }
+      }
+      pl.songs.removeWhere((s) => s.key == songIdOrKey || s.id == songIdOrKey);
       await _persist();
       _playlistsController.add(List.from(_playlists));
     }
@@ -717,7 +1318,15 @@ class DatabaseService {
     final idx = _playlists.indexWhere((p) => p.id == playlistId);
     if (idx != -1) {
       final idSet = songIdsOrKeys.toSet();
-      _playlists[idx].songs.removeWhere((s) => idSet.contains(s.key) || idSet.contains(s.id));
+      final pl = _playlists[idx];
+      if (pl.isArtistPlaylist) {
+        for (final s in pl.songs) {
+          if (idSet.contains(s.key) || idSet.contains(s.id)) {
+            pl.excludedSongKeys.add(s.key);
+          }
+        }
+      }
+      pl.songs.removeWhere((s) => idSet.contains(s.key) || idSet.contains(s.id));
       await _persist();
       _playlistsController.add(List.from(_playlists));
     }
@@ -750,6 +1359,33 @@ class DatabaseService {
     await _persist();
     _playlistsController.add(List.from(_playlists));
     return movedCount;
+  }
+
+  /// 自定义全部歌曲顺序（拖拽重排后一次性持久化，绝不丢弃并发新增的曲目）
+  Future<void> updateDownloadsOrder(List<Song> orderedSongs) async {
+    await init();
+    if (_downloads.isEmpty) return;
+    final byKey = <String, Song>{
+      for (final song in _downloads) song.key: song,
+    };
+    final reordered = <Song>[];
+    final placedKeys = <String>{};
+    for (final song in orderedSongs) {
+      final current = byKey[song.key];
+      if (current != null && placedKeys.add(current.key)) {
+        reordered.add(current);
+      }
+    }
+    for (final song in _downloads) {
+      if (placedKeys.add(song.key)) {
+        reordered.add(song);
+      }
+    }
+    _downloads
+      ..clear()
+      ..addAll(reordered);
+    await _persist(immediate: true);
+    _downloadsController.add(List.from(_downloads));
   }
 
   /// 调整歌单内部歌曲顺序 (拖拽重排)
@@ -832,6 +1468,7 @@ class DatabaseService {
     int addedCount = 0;
     for (final song in songs) {
       if (!pl.songs.any((s) => s.key == song.key || (s.id == song.id && s.source == song.source))) {
+        pl.excludedSongKeys.remove(song.key);
         pl.songs.insert(0, song);
         addedCount++;
       }
@@ -852,9 +1489,13 @@ class DatabaseService {
     for (final pl in _playlists) {
       final isInPl = pl.songs.any((s) => s.key == song.key || (s.id == song.id && s.source == song.source));
       if (targetSet.contains(pl.id) && !isInPl) {
+        pl.excludedSongKeys.remove(song.key);
         pl.songs.insert(0, song);
         changed = true;
       } else if (!targetSet.contains(pl.id) && isInPl) {
+        if (pl.isArtistPlaylist) {
+          pl.excludedSongKeys.add(song.key);
+        }
         pl.songs.removeWhere((s) => s.key == song.key || (s.id == song.id && s.source == song.source));
         changed = true;
       }
@@ -866,76 +1507,206 @@ class DatabaseService {
     }
   }
 
-  // ==================== 导出到手机公共存储与本地扫描 ====================
-
-  /// 导出单首歌曲到设备公共目录 (/storage/emulated/0/Music/DMusic 或 /storage/emulated/0/Download/DMusic)
-  Future<String?> exportSongToPublic(Song song) async {
-    if (song.localFilePath == null) return null;
-    final srcFile = File(song.localFilePath!);
-    if (!await srcFile.exists()) return null;
-
-    final targetDirs = [
-      Directory('/storage/emulated/0/Music/DMusic'),
-      Directory('/storage/emulated/0/Download/DMusic'),
-    ];
-
-    Directory? validDir;
-    for (final dir in targetDirs) {
-      try {
-        if (!await dir.exists()) {
-          await dir.create(recursive: true);
-        }
-        validDir = dir;
-        break;
-      } catch (_) {}
+  /// 原子批量应用按歌手一键分类/增量合集计划（单次落盘，并保留可撤销快照）
+  Future<ArtistApplySummary> applyArtistPlaylistPlans(
+    List<ArtistPlaylistApplyAction> actions,
+  ) async {
+    await init();
+    if (_hasLoadFailure) throw StateError('音乐库读取失败，原文件已保留，不能写入分类结果');
+    if (actions.isEmpty) {
+      return const ArtistApplySummary(
+        createdCount: 0,
+        updatedCount: 0,
+        addedSongsCount: 0,
+      );
     }
 
-    if (validDir == null) {
-      try {
-        final extDirs = await getExternalStorageDirectories(type: StorageDirectory.music);
-        if (extDirs != null && extDirs.isNotEmpty) {
-          validDir = extDirs.first;
+    final snapshot = _playlists.map((p) => p.clone()).toList();
+    var created = 0;
+    var updated = 0;
+    var addedSongs = 0;
+    final now = DateTime.now();
+
+    for (final action in actions) {
+      if (action.songs.isEmpty) continue;
+      if (action.targetPlaylistId != null) {
+        final idx = _playlists.indexWhere((p) => p.id == action.targetPlaylistId);
+        if (idx == -1) continue;
+        final pl = _playlists[idx];
+        var addedToPl = 0;
+        for (final song in action.songs) {
+          final exists = pl.songs.any(
+            (s) => s.key == song.key || (s.id == song.id && s.source == song.source),
+          );
+          if (exists || pl.excludedSongKeys.contains(song.key)) continue;
+          pl.songs.add(song);
+          addedToPl++;
         }
-      } catch (_) {}
-    }
-
-    if (validDir == null) return null;
-
-    final fileName = srcFile.uri.pathSegments.last;
-    final destFile = File('${validDir.path}/$fileName');
-    await srcFile.copy(destFile.path);
-
-    // 同步复制 LRC 歌词
-    if (song.lrcPath != null) {
-      final lrcFile = File(song.lrcPath!);
-      if (await lrcFile.exists()) {
-        try {
-          final lrcName = lrcFile.uri.pathSegments.last;
-          await lrcFile.copy('${validDir.path}/$lrcName');
-        } catch (_) {}
+        if (addedToPl > 0) {
+          if (pl.artistKey == null && action.artistKey.isNotEmpty) {
+            pl.artistKey = action.artistKey;
+          }
+          updated++;
+          addedSongs += addedToPl;
+        }
+      } else {
+        final uniqueKeys = <String>{};
+        final dedupedSongs = action.songs
+            .where((s) => uniqueKeys.add(s.key))
+            .toList();
+        if (dedupedSongs.isEmpty) continue;
+        final newPl = CustomPlaylist(
+          id: _nextPlaylistId(),
+          name: action.playlistName.trim().isEmpty ? '歌手合集' : action.playlistName.trim(),
+          createTime: now,
+          songs: dedupedSongs,
+          artistKey: action.artistKey.isEmpty ? null : action.artistKey,
+        );
+        // Append after existing playlists so user-pinned manual playlists remain at top.
+        _playlists.add(newPl);
+        created++;
+        addedSongs += dedupedSongs.length;
       }
     }
 
-    return destFile.path;
+    if (created == 0 && updated == 0) {
+      return const ArtistApplySummary(
+        createdCount: 0,
+        updatedCount: 0,
+        addedSongsCount: 0,
+      );
+    }
+
+    try {
+      await _persist(immediate: true);
+    } catch (_) {
+      _playlists
+        ..clear()
+        ..addAll(snapshot);
+      rethrow;
+    }
+
+    _artistClassificationSnapshot = snapshot;
+    _playlistsController.add(List.from(_playlists));
+    return ArtistApplySummary(
+      createdCount: created,
+      updatedCount: updated,
+      addedSongsCount: addedSongs,
+    );
   }
 
-  /// 批量导出歌曲到公共存储
-  Future<Map<String, dynamic>> batchExportSongs(List<Song> songs) async {
-    int count = 0;
-    String targetPath = '';
+  /// 撤销最近一次按歌手一键归类操作
+  Future<bool> undoLastArtistClassification() async {
+    await init();
+    final snapshot = _artistClassificationSnapshot;
+    if (snapshot == null) return false;
+    final rollback = _playlists.map((p) => p.clone()).toList();
+    _playlists
+      ..clear()
+      ..addAll(snapshot.map((p) => p.clone()));
+    try {
+      await _persist(immediate: true);
+    } catch (_) {
+      _playlists
+        ..clear()
+        ..addAll(rollback);
+      rethrow;
+    }
+    _artistClassificationSnapshot = null;
+    _playlistsController.add(List.from(_playlists));
+    return true;
+  }
+
+  // ==================== 导出到手机公共存储与本地扫描 ====================
+
+  /// 返回本次可用的音频文件，歌词作为附属文件同步导出。
+  Future<List<ExportedMusicFile>> batchExportSongs(List<Song> songs) async {
+    final targetDirs = [
+      if (Platform.isAndroid) ...[
+        Directory('/storage/emulated/0/Music/DMusic'),
+        Directory('/storage/emulated/0/Download/DMusic'),
+      ],
+    ];
+    try {
+      final external = await getExternalStorageDirectories(
+        type: StorageDirectory.music,
+      );
+      if (external != null) targetDirs.addAll(external);
+    } catch (_) {}
+
+    final results = <ExportedMusicFile>[];
+    final usedPaths = <String>{};
     for (final song in songs) {
-      final exported = await exportSongToPublic(song);
-      if (exported != null) {
-        count++;
-        if (targetPath.isEmpty) {
-          targetPath = File(exported).parent.path;
+      final localPath = song.localFilePath;
+      if (localPath == null || localPath.isEmpty) continue;
+      final source = File(localPath);
+      try {
+        if (await source.length() <= 0) continue;
+      } on FileSystemException {
+        continue;
+      }
+
+      final name = source.uri.pathSegments.last;
+      final dot = name.lastIndexOf('.');
+      final stem = dot > 0 ? name.substring(0, dot) : name;
+      final extension = dot > 0 ? name.substring(dot) : '';
+      for (final dir in targetDirs) {
+        try {
+          await dir.create(recursive: true);
+          var exportedStem = stem;
+          var destination = File('${dir.path}/$name');
+          for (var index = 2; usedPaths.contains(destination.path); index++) {
+            exportedStem = '$stem ($index)';
+            destination = File('${dir.path}/$exportedStem$extension');
+          }
+          final bytes = await _copyExportFile(source, destination);
+          results.add((song: song, path: destination.path, bytes: bytes));
+          usedPaths.add(destination.path);
+
+          final lyricPath = song.lrcPath;
+          if (lyricPath != null && lyricPath.isNotEmpty) {
+            try {
+              await _copyExportFile(
+                File(lyricPath),
+                File('${dir.path}/$exportedStem.lrc'),
+              );
+            } on FileSystemException {
+              // A missing or unwritable lyric does not invalidate the audio.
+            }
+          }
+          break;
+        } on FileSystemException {
+          // An existing public directory may still be unwritable on Android.
         }
       }
     }
-    return {
-      'count': count,
-      'targetPath': targetPath.isNotEmpty ? targetPath : '/storage/emulated/0/Music/DMusic',
-    };
+    return results;
+  }
+
+  Future<int> _copyExportFile(File source, File destination) async {
+    if (await destination.exists() &&
+        await FileSystemEntity.identical(source.path, destination.path)) {
+      return source.length();
+    }
+    final name = destination.uri.pathSegments.last;
+    final staging = File(
+      '${destination.parent.path}/.dmusic-${DateTime.now().microsecondsSinceEpoch}-$name',
+    );
+    try {
+      await source.copy(staging.path);
+      final bytes = await staging.length();
+      if (bytes == 0) {
+        throw FileSystemException('文件为空', source.path);
+      }
+      await staging.rename(destination.path);
+      return bytes;
+    } finally {
+      try {
+        if (await staging.exists()) await staging.delete();
+      } on FileSystemException {
+        // Leave the original error for the caller to handle.
+      }
+    }
   }
 
   /// 扫描手机本地音乐并导入到曲库
@@ -989,6 +1760,13 @@ class DatabaseService {
                   downloadTime: DateTime.now(),
                 );
 
+                try {
+                  final scannedStat = await entity.stat();
+                  if (scannedStat.type != FileSystemEntityType.notFound) {
+                    _verifiedFileFingerprints[entity.path] =
+                        _fileFingerprint(scannedStat);
+                  }
+                } catch (_) {}
                 _downloads.insert(0, song);
                 existingPaths.add(entity.path);
                 newCount++;

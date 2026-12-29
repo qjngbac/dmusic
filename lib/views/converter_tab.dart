@@ -5,16 +5,18 @@ import 'package:share_plus/share_plus.dart';
 import '../models/song.dart';
 import '../services/audio_converter_service.dart';
 import '../services/database_service.dart';
+import '../services/fallback_cover_service.dart';
 import '../services/player_service.dart';
+import 'converter_settings_sheet.dart';
 
 class ConverterTab extends StatefulWidget {
   const ConverterTab({super.key});
 
   @override
-  State<ConverterTab> createState() => _ConverterTabState();
+  State<ConverterTab> createState() => ConverterTabState();
 }
 
-class _ConverterTabState extends State<ConverterTab> {
+class ConverterTabState extends State<ConverterTab> {
   final AudioConverterService _converter = AudioConverterService();
   final DatabaseService _db = DatabaseService();
   final PlayerService _player = PlayerService();
@@ -24,14 +26,171 @@ class _ConverterTabState extends State<ConverterTab> {
   String _targetBitrate = '320k';
   int _sampleRate = 44100;
   bool _isConverting = false;
-  bool _saveToLibrary = true;
-  bool _exportToPublic = true;
+  bool _showAdvanced = false;
 
   final List<String> _formats = ['mp3', 'wav', 'flac', 'aac', 'm4a'];
   final List<String> _bitrates = ['320k', '256k', '192k', '128k', '64k'];
 
+  Future<void> _openConverterSettings() async {
+    await ConverterSettingsSheet.show(context);
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void selectSongForConversion(Song song) {
+    if (!mounted) return;
+    setState(() {
+      _selectedSong = song;
+    });
+  }
+
+  String get _activePresetId {
+    if (_targetFormat == 'mp3' && _targetBitrate == '320k' && _sampleRate == 44100) {
+      return 'mp3_320';
+    }
+    if (_targetFormat == 'flac' && _sampleRate == 48000) {
+      return 'flac_lossless';
+    }
+    if (_targetFormat == 'm4a' && _targetBitrate == '256k' && _sampleRate == 44100) {
+      return 'm4a_256';
+    }
+    return 'custom';
+  }
+
+  void _applyPreset(String presetId) {
+    setState(() {
+      switch (presetId) {
+        case 'mp3_320':
+          _targetFormat = 'mp3';
+          _targetBitrate = '320k';
+          _sampleRate = 44100;
+          break;
+        case 'flac_lossless':
+          _targetFormat = 'flac';
+          _targetBitrate = '320k';
+          _sampleRate = 48000;
+          break;
+        case 'm4a_256':
+          _targetFormat = 'm4a';
+          _targetBitrate = '256k';
+          _sampleRate = 44100;
+          break;
+      }
+    });
+  }
+
+  String _buildSummaryText() {
+    final isLossless = AudioConverterService.losslessFormats.contains(_targetFormat);
+    final fmt = _targetFormat.toUpperCase();
+    final br = isLossless ? '无损' : _targetBitrate;
+    final sr = _sampleRate == 0 ? '保持原样' : (_sampleRate == 48000 ? '48.0 kHz' : '44.1 kHz');
+    return '$fmt · $br · $sr';
+  }
+
+  Widget _buildRuleSummaryCard() {
+    final s = _db.appSettings;
+    final dirDisplay = s.effectiveConverterOutputDirDisplay;
+    final dirSegments = dirDisplay.split(RegExp(r'[/\\]')).where((e) => e.isNotEmpty).toList();
+    final shortDir = dirSegments.length >= 2
+        ? '/${dirSegments[dirSegments.length - 2]}/${dirSegments.last}'
+        : dirDisplay;
+    final nameLabel = switch (s.converterNamePattern) {
+      'title-artist' => '歌名 - 歌手',
+      'artist-title' => '歌手 - 歌名',
+      _ => '原文件名',
+    };
+    final conflictLabel = switch (s.converterConflictPolicy) {
+      'skip' => '同名跳过',
+      'overwrite' => '同名覆盖',
+      _ => '同名加序号',
+    };
+    final tags = <String>[
+      if (s.converterExportToPublic) '目录：$shortDir' else '仅应用内保存',
+      '命名：$nameLabel',
+      if (s.converterAutoAddToLibrary) '自动入库' else '不入库',
+      if (s.converterKeepSourceFile) '保留原文件' else '转后删原文件',
+      if (s.converterExportToPublic) conflictLabel,
+    ];
+
+    return Material(
+      color: const Color(0xFF06B6D4).withValues(alpha: 0.08),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(13),
+        side: BorderSide(color: const Color(0xFF22D3EE).withValues(alpha: 0.28)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: _openConverterSettings,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(13, 11, 12, 11),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.folder_outlined, color: Color(0xFF22D3EE), size: 15),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      '当前输出规则',
+                      style: TextStyle(
+                        color: Color(0xFFCFFAFE),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    '转码设置',
+                    style: TextStyle(
+                      color: Color(0xFF22D3EE),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right_rounded, color: Color(0xFF22D3EE), size: 16),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: tags.map((tag) {
+                  final warn = tag == '转后删原文件';
+                  return Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                    decoration: BoxDecoration(
+                      color: warn
+                          ? const Color(0xFFF59E0B).withValues(alpha: 0.14)
+                          : const Color(0xFF0C111D),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(
+                        color: warn
+                            ? const Color(0xFFFBBF24).withValues(alpha: 0.4)
+                            : Colors.white12,
+                      ),
+                    ),
+                    child: Text(
+                      tag,
+                      style: TextStyle(
+                        color: warn ? const Color(0xFFFBBF24) : const Color(0xFFCBD5E1),
+                        fontSize: 11,
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final activePreset = _activePresetId;
+
     return Scaffold(
       backgroundColor: const Color(0xFF0A0D14),
       appBar: AppBar(
@@ -49,104 +208,145 @@ class _ConverterTabState extends State<ConverterTab> {
             ),
             const SizedBox(width: 10),
             const Text(
-              '音频格式转换工作台',
+              '音频格式转换',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
             ),
           ],
         ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Center(
+              child: Tooltip(
+                message: '转码设置',
+                child: InkWell(
+                  onTap: _openConverterSettings,
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF131A29),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: const Color(0xFF22D3EE).withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.settings_outlined,
+                      color: Color(0xFF22D3EE),
+                      size: 20,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 140),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 140),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 提示横幅
+            // 1. 待转换文件卡片
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    const Color(0xFF06B6D4).withValues(alpha: 0.15),
-                    const Color(0xFF6366F1).withValues(alpha: 0.1),
-                  ],
-                ),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFF06B6D4).withValues(alpha: 0.3)),
-              ),
-              child: const Row(
-                children: [
-                  Icon(Icons.auto_awesome, color: Color(0xFF22D3EE), size: 22),
-                  SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      '纯本地音频重编码与格式重容器化，转换后自动存入手机媒体库，车载与各类便携设备即开即听。',
-                      style: TextStyle(color: Colors.white70, fontSize: 11.5, height: 1.4),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 18),
-
-            // 1. 选择待转换源文件
-            const Text('1. 选择源音频文件', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
                 color: const Color(0xFF131A29),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.white10),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _selectedSong != null
+                      ? const Color(0xFF6366F1).withValues(alpha: 0.35)
+                      : Colors.white10,
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: _selectedSong != null
+                              ? SongCoverImage(song: _selectedSong!, fit: BoxFit.cover)
+                              : Container(
+                                  color: const Color(0xFF1E293B),
+                                  child: const Icon(Icons.audio_file_rounded, color: Color(0xFF818CF8), size: 22),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
                       Expanded(
-                        child: Text(
-                          _selectedSong != null
-                              ? '${_selectedSong!.name} (${_selectedSong!.quality})'
-                              : '请选择待转换音频（支持手机外部文件与本地曲库）',
-                          style: TextStyle(
-                            color: _selectedSong != null ? Colors.white : Colors.white38,
-                            fontSize: 13,
-                            fontWeight: _selectedSong != null ? FontWeight.w600 : FontWeight.normal,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _selectedSong != null ? _selectedSong!.name : '尚未选择源文件',
+                              style: TextStyle(
+                                color: _selectedSong != null ? Colors.white : Colors.white70,
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              _selectedSong != null
+                                  ? '${_selectedSong!.artist.isEmpty ? "本地音频" : _selectedSong!.artist} · ${_selectedSong!.quality}'
+                                  : '支持导入 MP3 / FLAC / WAV / M4A 等音频',
+                              style: const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 11.5,
+                                height: 1.35,
+                              ),
+                              maxLines: _selectedSong != null ? 1 : 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF34D399),
+                            side: const BorderSide(color: Color(0x6610B981)),
+                            padding: const EdgeInsets.symmetric(vertical: 9),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                           ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          icon: const Icon(Icons.file_open_rounded, size: 15),
+                          label: const Text('外部导入', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                          onPressed: _pickExternalFile,
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      // 外部导入
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFF34D399),
-                          side: const BorderSide(color: Color(0x6610B981)),
-                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF1E293B),
+                            foregroundColor: const Color(0xFFA5B4FC),
+                            elevation: 0,
+                            padding: const EdgeInsets.symmetric(vertical: 9),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          ),
+                          icon: const Icon(Icons.library_music_rounded, size: 15),
+                          label: const Text('从曲库选择', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                          onPressed: _showSongPicker,
                         ),
-                        icon: const Icon(Icons.file_open_rounded, size: 14),
-                        label: const Text('外部导入', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
-                        onPressed: _pickExternalFile,
-                      ),
-                      const SizedBox(width: 6),
-                      // 本地曲库
-                      ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF1E293B),
-                          foregroundColor: const Color(0xFF818CF8),
-                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        ),
-                        icon: const Icon(Icons.playlist_add_check_rounded, size: 14),
-                        label: const Text('曲库选择', style: TextStyle(fontSize: 11.5)),
-                        onPressed: _showSongPicker,
                       ),
                     ],
                   ),
                   if (_selectedSong?.localFilePath != null) ...[
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 10),
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
@@ -188,100 +388,178 @@ class _ConverterTabState extends State<ConverterTab> {
                 ],
               ),
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 18),
 
-            // 2. 目标格式选择
-            const Text('2. 目标输出格式', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              children: _formats.map((fmt) {
-                final isSelected = _targetFormat == fmt;
-                return ChoiceChip(
-                  label: Text(fmt.toUpperCase(), style: TextStyle(color: isSelected ? Colors.white : Colors.white70, fontWeight: FontWeight.bold, fontSize: 12)),
-                  selected: isSelected,
-                  selectedColor: const Color(0xFF6366F1),
-                  backgroundColor: const Color(0xFF131A29),
-                  onSelected: (v) {
-                    if (v) setState(() => _targetFormat = fmt);
-                  },
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 20),
-
-            // 3. 码率选择
-            const Text('3. 编码比特率', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              children: _bitrates.map((br) {
-                final isSelected = _targetBitrate == br;
-                return ChoiceChip(
-                  label: Text(br, style: TextStyle(color: isSelected ? Colors.white : Colors.white70, fontSize: 12)),
-                  selected: isSelected,
-                  selectedColor: const Color(0xFF06B6D4),
-                  backgroundColor: const Color(0xFF131A29),
-                  onSelected: (v) {
-                    if (v) setState(() => _targetBitrate = br);
-                  },
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 20),
-
-            // 4. 采样率
-            const Text('4. 声学采样率', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-            const SizedBox(height: 8),
+            // 2. 一键常用预设
+            const Text('快捷转换预设', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
+            const SizedBox(height: 10),
             Row(
               children: [
-                _buildSampleRateChip(44100, '44.1 kHz (标准CD)'),
+                Expanded(
+                  child: _buildPresetCard(
+                    title: '通用 MP3',
+                    subtitle: '320k · 兼容车载',
+                    icon: Icons.audiotrack_rounded,
+                    accent: const Color(0xFF6366F1),
+                    selected: activePreset == 'mp3_320',
+                    onTap: () => _applyPreset('mp3_320'),
+                  ),
+                ),
                 const SizedBox(width: 8),
-                _buildSampleRateChip(48000, '48.0 kHz (高保真影音)'),
+                Expanded(
+                  child: _buildPresetCard(
+                    title: '无损 FLAC',
+                    subtitle: '母带 · 48kHz',
+                    icon: Icons.high_quality_rounded,
+                    accent: const Color(0xFFF59E0B),
+                    selected: activePreset == 'flac_lossless',
+                    onTap: () => _applyPreset('flac_lossless'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _buildPresetCard(
+                    title: '高清 M4A',
+                    subtitle: '256k · 省空间',
+                    icon: Icons.graphic_eq_rounded,
+                    accent: const Color(0xFF06B6D4),
+                    selected: activePreset == 'm4a_256',
+                    onTap: () => _applyPreset('m4a_256'),
+                  ),
+                ),
               ],
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 14),
 
-            // 5. 产物留存与导出设定
-            const Text('5. 产物留存与导出设定', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-            const SizedBox(height: 8),
+            // 3. 当前参数摘要 & 折叠高级设置
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
               decoration: BoxDecoration(
                 color: const Color(0xFF131A29),
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(14),
                 border: Border.all(color: Colors.white10),
               ),
-              child: Material(
-                color: Colors.transparent,
-                child: Column(
-                  children: [
-                    CheckboxListTile(
-                      value: _saveToLibrary,
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      activeColor: const Color(0xFF6366F1),
-                      title: const Text('留在本软件内 (加入已下载曲库)', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600)),
-                      subtitle: const Text('可在“我的歌单-全部歌曲”中管理与播放，支持加入专属合集', style: TextStyle(color: Colors.white38, fontSize: 11)),
-                      onChanged: (v) => setState(() => _saveToLibrary = v ?? true),
+              child: Column(
+                children: [
+                  InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.tune_rounded, color: Color(0xFF818CF8), size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  '自定义编码参数',
+                                  style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  _buildSummaryText(),
+                                  style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Icon(
+                            _showAdvanced
+                                ? Icons.keyboard_arrow_up_rounded
+                                : Icons.keyboard_arrow_down_rounded,
+                            color: Colors.white54,
+                          ),
+                        ],
+                      ),
                     ),
+                  ),
+                  if (_showAdvanced) ...[
                     const Divider(color: Colors.white10, height: 1),
-                    CheckboxListTile(
-                      value: _exportToPublic,
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      activeColor: const Color(0xFF10B981),
-                      title: const Text('导出到手机公共存储 (/Music/DMusic)', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600)),
-                      subtitle: const Text('自动备份至公共 Music 目录，车载音响与第三方播放器即插即用', style: TextStyle(color: Colors.white38, fontSize: 11)),
-                      onChanged: (v) => setState(() => _exportToPublic = v ?? false),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('目标输出格式', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600, fontSize: 12.5)),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: _formats.map((fmt) {
+                              final isSelected = _targetFormat == fmt;
+                              return ChoiceChip(
+                                label: Text(
+                                  fmt.toUpperCase(),
+                                  style: TextStyle(
+                                    color: isSelected ? Colors.white : Colors.white70,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                selected: isSelected,
+                                selectedColor: const Color(0xFF6366F1),
+                                backgroundColor: const Color(0xFF0A0D14),
+                                onSelected: (v) {
+                                  if (v) setState(() => _targetFormat = fmt);
+                                },
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 14),
+                          const Text('编码比特率', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600, fontSize: 12.5)),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: _bitrates.map((br) {
+                              final isSelected = _targetBitrate == br;
+                              final disabled = AudioConverterService.losslessFormats.contains(_targetFormat);
+                              return ChoiceChip(
+                                label: Text(
+                                  br,
+                                  style: TextStyle(
+                                    color: disabled ? Colors.white24 : (isSelected ? Colors.white : Colors.white70),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                selected: isSelected,
+                                selectedColor: const Color(0xFF06B6D4),
+                                backgroundColor: const Color(0xFF0A0D14),
+                                onSelected: (v) {
+                                  if (v && !disabled) setState(() => _targetBitrate = br);
+                                },
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 14),
+                          const Text('声学采样率', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600, fontSize: 12.5)),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              _buildSampleRateChip(0, '保持原样'),
+                              _buildSampleRateChip(44100, '44.1 kHz (标准CD)'),
+                              _buildSampleRateChip(48000, '48.0 kHz (高保真)'),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                        ],
+                      ),
                     ),
                   ],
-                ),
+                ],
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 12),
 
-            // 6. 立即转换按钮
+            // 3.5 当前输出规则摘要（点击直达右上角转码设置）
+            _buildRuleSummaryCard(),
+            const SizedBox(height: 16),
+
+            // 4. 立即开始转换按钮
             SizedBox(
               width: double.infinity,
               height: 48,
@@ -289,21 +567,21 @@ class _ConverterTabState extends State<ConverterTab> {
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF6366F1),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  elevation: 6,
+                  elevation: 4,
                 ),
                 icon: _isConverting
                     ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
                     : const Icon(Icons.flash_on_rounded, color: Colors.white),
                 label: Text(
-                  _isConverting ? '正在重编码转码中...' : '开始转换格式',
+                  _isConverting ? '正在 FFmpeg 转码中...' : '立即开始转换',
                   style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
                 ),
                 onPressed: _isConverting ? null : _startConvert,
               ),
             ),
-            const SizedBox(height: 28),
+            const SizedBox(height: 24),
 
-            // 6. 转换历史与任务成果
+            // 5. 转换任务与成果记录
             const Text('转换任务与成果记录', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
             const SizedBox(height: 8),
             StreamBuilder<List<ConversionTask>>(
@@ -319,7 +597,7 @@ class _ConverterTabState extends State<ConverterTab> {
                       color: const Color(0xFF131A29).withValues(alpha: 0.5),
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: const Text('暂无转换记录，点击上方按钮即可开始转换', style: TextStyle(color: Colors.white38, fontSize: 12)),
+                    child: const Text('暂无转换记录，选择歌曲并点击上方按钮开始转换', style: TextStyle(color: Colors.white38, fontSize: 12)),
                   );
                 }
 
@@ -334,6 +612,62 @@ class _ConverterTabState extends State<ConverterTab> {
     );
   }
 
+  Widget _buildPresetCard({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color accent,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+        decoration: BoxDecoration(
+          color: selected ? accent.withValues(alpha: 0.16) : const Color(0xFF131A29),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? accent : Colors.white10,
+            width: selected ? 1.4 : 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, color: selected ? accent : Colors.white54, size: 20),
+            const SizedBox(height: 8),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                title,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 12.5,
+                ),
+              ),
+            ),
+            const SizedBox(height: 2),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                subtitle,
+                style: TextStyle(
+                  color: selected ? Colors.white70 : Colors.white38,
+                  fontSize: 10.5,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
   Widget _buildSampleRateChip(int rate, String label) {
     final isSelected = _sampleRate == rate;
     return ChoiceChip(
@@ -388,13 +722,21 @@ class _ConverterTabState extends State<ConverterTab> {
               ),
             ],
           ),
-          if (task.status != '已完成') ...[
+          if (task.isInProgress) ...[
             const SizedBox(height: 8),
             LinearProgressIndicator(
               value: task.progress,
               backgroundColor: const Color(0xFF1E293B),
               valueColor: const AlwaysStoppedAnimation(Color(0xFF06B6D4)),
             ),
+          ],
+          if (task.errorMessage != null && task.errorMessage!.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(task.errorMessage!, style: const TextStyle(color: Color(0xFFFCA5A5), fontSize: 11), maxLines: 2, overflow: TextOverflow.ellipsis),
+          ],
+          if (task.isInProgress) ...[
+            const SizedBox(height: 4),
+            Align(alignment: Alignment.centerRight, child: TextButton.icon(icon: const Icon(Icons.stop_circle_outlined, size: 15, color: Color(0xFFFBBF24)), label: const Text('取消', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11.5)), onPressed: () => _converter.cancelTask(task))),
           ],
           if (task.outputPath != null) ...[
             const SizedBox(height: 8),
@@ -709,6 +1051,7 @@ class _ConverterTabState extends State<ConverterTab> {
     setState(() => _isConverting = true);
 
     try {
+      final convSettings = _db.appSettings;
       final task = await _converter.convertAudio(
         sourceFile: srcFile,
         title: _selectedSong!.name,
@@ -716,16 +1059,22 @@ class _ConverterTabState extends State<ConverterTab> {
         targetFormat: _targetFormat,
         targetBitrate: _targetBitrate,
         sampleRate: _sampleRate,
-        saveToLibrary: _saveToLibrary,
-        exportToPublic: _exportToPublic,
+        saveToLibrary: convSettings.converterAutoAddToLibrary,
+        exportToPublic: convSettings.converterExportToPublic,
+        customOutputDir: convSettings.converterOutputDir,
+        namePattern: convSettings.converterNamePattern,
+        conflictPolicy: convSettings.converterConflictPolicy,
+        keepMetadata: convSettings.converterKeepMetadata,
+        copyLyrics: convSettings.converterCopyLyrics,
+        deleteSourceAfterSuccess: !convSettings.converterKeepSourceFile,
       );
 
       if (mounted) {
         setState(() => _isConverting = false);
         final List<String> notices = [];
-        if (_saveToLibrary) notices.add('已存入软件曲库');
-        if (_exportToPublic && task.exportedPublicPath != null) {
-          notices.add('已导出到公共存储');
+        if (convSettings.converterAutoAddToLibrary) notices.add('已存入软件曲库');
+        if (convSettings.converterExportToPublic && task.exportedPublicPath != null) {
+          notices.add('已导出到输出目录');
         }
         final msg = notices.isNotEmpty
             ? '转换成功！${notices.join('，')}'

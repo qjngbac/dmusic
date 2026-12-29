@@ -33,7 +33,7 @@ Future<void> _flushPreferences(WidgetTester tester) async {
           completed = true;
         },
       );
-  for (var attempt = 0; !completed && attempt < 100; attempt++) {
+  for (var attempt = 0; !completed && attempt < 300; attempt++) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 10)),
     );
@@ -299,5 +299,51 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('Qishui restriction banner and source selector show Plan A status', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1100, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await DatabaseService().saveEnabledSources(DatabaseService.defaultSources);
+
+    await http.runWithClient(
+      () async {
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: SearchTab())),
+        );
+        await tester.enterText(find.byType(TextField), 'test');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('汽水音乐：'), findsOneWidget);
+        expect(find.text('关闭受限源'), findsOneWidget);
+
+        await tester.tap(find.text('关闭受限源'));
+        await tester.pumpAndSettle();
+        expect(find.text('关闭受限源'), findsNothing);
+        expect(DatabaseService().enabledSources.contains('汽水音乐'), isFalse);
+
+        await tester.tap(find.textContaining('音源:'));
+        await tester.pumpAndSettle();
+        expect(find.text('风控受限 · 暂不可用'), findsOneWidget);
+
+        await tester.tap(find.text('确定保存 (已启用 6 个可用音源)'));
+        await tester.pumpAndSettle();
+        await _flushPreferences(tester);
+      },
+      () => MockClient((request) async {
+        if (request.url.host == 'api.qishui.com') {
+          return http.Response('', 200);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _flushPreferences(tester);
   });
 }

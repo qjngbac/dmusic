@@ -332,6 +332,70 @@ void main() {
   });
 
   test(
+    'cache settings survive reopen and Wi-Fi restricts only preloading',
+    () async {
+      expect(
+        (await cache.status()).maxBytes,
+        PlaybackCacheService.defaultMaxBytes,
+      );
+      await cache.setMaxBytes(512 * 1024 * 1024);
+      await cache.setWifiOnlyPreload(true);
+      await cache.dispose();
+      var onWifi = false;
+      cache = PlaybackCacheService(
+        directory: directory,
+        isOnWifi: () async => onWifi,
+      );
+      final settings = await cache.status();
+      expect(settings.maxBytes, 512 * 1024 * 1024);
+      expect(settings.wifiOnlyPreload, isTrue);
+      expect(await cache.mayPreloadNetwork(), isFalse);
+      await fill('explicit-playback');
+      onWifi = true;
+      expect(await cache.mayPreloadNetwork(), isTrue);
+    },
+  );
+
+  test(
+    'complete cache hint and cleanup respect files pinned for playback',
+    () async {
+      await fill('playing');
+      await fill('unused');
+      final playing = await cache.find(song('playing'));
+      expect(playing, isNotNull);
+      expect(
+        await cache.completeSongKeys([
+          song('playing'),
+          song('unused'),
+          song('missing'),
+        ]),
+        {song('playing').key, song('unused').key},
+      );
+      expect((await cache.status()).usedBytes, 2 * bytes.length);
+      await cache.clearUnused();
+      expect(await cache.completeSongKeys([song('playing'), song('unused')]), {
+        song('playing').key,
+      });
+      expect(await playing!.file.exists(), isTrue);
+      expect((await cache.status()).usedBytes, bytes.length);
+      await playing.release();
+      await cache.clearUnused();
+      expect((await cache.status()).usedBytes, 0);
+    },
+  );
+
+  test('lowering the quota never interrupts a playing cache file', () async {
+    await fill('playing');
+    await fill('unused');
+    final playing = (await cache.find(song('playing')))!;
+    await cache.setMaxBytes(bytes.length ~/ 2);
+    expect(await playing.file.readAsBytes(), bytes);
+    expect((await cache.status()).usedBytes, bytes.length);
+    await playing.release();
+    expect((await cache.status()).usedBytes, 0);
+  });
+
+  test(
     'concurrent native requests never mix or replace an active entry',
     () async {
       final source = await cache.createSource(

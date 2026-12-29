@@ -12,13 +12,47 @@ import 'audio_inspector.dart';
 import 'database_service.dart';
 import 'widget_service.dart';
 import 'playback_cache_service.dart';
+import 'replay_gain.dart';
+import 'listening_stats_service.dart';
+import 'listening_tracker.dart';
+
+enum PlaybackPath { download, cache, network }
+
+class PlaybackDetails {
+  final String songKey;
+  final String requestedQuality;
+  final PlaybackPath path;
+  final String? provider;
+  final RealAudioInfo? info;
+  final ReplayGain? replayGain;
+  const PlaybackDetails({
+    required this.songKey,
+    required this.requestedQuality,
+    required this.path,
+    this.provider,
+    this.info,
+    this.replayGain,
+  });
+  String get actualLabel {
+    final audio = info;
+    if (audio == null || !audio.isValid) return '尚未验证';
+    return '${audio.format} · ${audio.bitrateKbps > 0 ? '${audio.bitrateKbps} kbps' : '码率未知'}';
+  }
+
+  String get pathLabel => switch (path) {
+    PlaybackPath.download => '下载 / 本地文件',
+    PlaybackPath.cache => '播放缓存',
+    PlaybackPath.network => provider == null ? '网络流' : '网络流 · $provider',
+  };
+}
 
 class _PlaybackInput {
   final Source source;
   final Future<void> Function()? release;
   final CachedPlayback? cached;
+  final PlaybackDetails? details;
 
-  _PlaybackInput(this.source, {this.release, this.cached});
+  _PlaybackInput(this.source, {this.release, this.cached, this.details});
 }
 
 enum PlayMode {
@@ -36,11 +70,21 @@ class PlayerService {
   }
 
   final AudioPlayer _player = AudioPlayer();
+  final _listening = ListeningTracker(
+    generation: () => ListeningStatsService.instance.generation,
+    append: (samples, generation) => ListeningStatsService.instance.append(
+      samples, generation: generation,
+    ),
+  );
+  int _listeningNativeChanges = 0;
+  bool _listeningReady = false;
   final List<StreamSubscription<dynamic>> _playerSubscriptions = [];
   Song? _currentSong;
   List<Song> _playlist = [];
   int _currentIndex = -1;
   final List<int> _shuffleHistory = [];
+  final _searchRenditionsByKey = <String, List<Song>>{};
+  final _failedSearchRenditions = <String>{};
 
   double _playbackRate = 1.0;
   double get playbackRate => _playbackRate;
@@ -66,6 +110,11 @@ class PlayerService {
   final _lyricsController = StreamController<List<LrcLine>>.broadcast();
   Stream<List<LrcLine>> get lyricsStream => _lyricsController.stream;
   List<LrcLine> get currentLyrics => _currentLyrics;
+
+  bool _isLoadingLyrics = false;
+  final _lyricsLoadingController = StreamController<bool>.broadcast();
+  Stream<bool> get lyricsLoadingStream => _lyricsLoadingController.stream;
+  bool get isLoadingLyrics => _isLoadingLyrics;
 
   final _lyricOffsetController = StreamController<int>.broadcast();
   Stream<int> get lyricOffsetStream => _lyricOffsetController.stream;
@@ -115,8 +164,10 @@ class PlayerService {
   DateTime? _lastToggleTime;
   String? _currentCustomPlaylistId;
   String? get currentCustomPlaylistId => _currentCustomPlaylistId;
+  bool _isAllDownloadsQueue = false;
 
   void _setTransitioning(bool value) {
+    if (_isTransitioning != value) _listening.breakProgress();
     _isTransitioning = value;
     _transitioningController.add(value);
   }
@@ -142,6 +193,8 @@ class PlayerService {
   Duration _currentDuration = Duration.zero;
   bool _isPreloading = false;
   String? _preloadedSongId;
+  Song? _preparedNextSong;
+  String? _shuffleNextKey;
   Duration? _pendingSeekPosition;
 
   // 播放断点记忆与无缝续播状态
@@ -162,6 +215,84 @@ class PlayerService {
   Source? _activePlaybackSource;
   final List<Future<void> Function()> _retainedPlaybackLeases = [];
   CachedPlayback? _activeCachedPlayback;
+  PlaybackDetails? _playbackDetails;
+  PlaybackDetails? get playbackDetails =>
+      _playbackDetails?.songKey == _currentSong?.key ? _playbackDetails : null;
+  String get requestedQuality =>
+      _currentSong == null ? '256k' : _requestedQuality(_currentSong!);
+  final _playbackDetailsController =
+      StreamController<PlaybackDetails?>.broadcast();
+  Stream<PlaybackDetails?> get playbackDetailsStream =>
+      _playbackDetailsController.stream;
+  bool _volumeBalanceEnabled = false;
+  bool get volumeBalanceEnabled => _volumeBalanceEnabled;
+  double _volumeEnvelope = 1.0;
+  Future<void> _balanceSettingsQueue = Future.value();
+  String get volumeBalanceStatus => !_volumeBalanceEnabled
+      ? '默认关闭 · 仅使用本地 ReplayGain 标签'
+      : playbackDetails?.replayGain == null
+      ? '本曲无可用标签，保持原音量'
+      : 'ReplayGain 已生效 · 仅衰减，避免增益削波';
+
+  double _balancedGain(PlaybackDetails? details) =>
+      _volumeBalanceEnabled ? details?.replayGain?.gain ?? 1.0 : 1.0;
+
+  Future<void> _setVolume(double value) async {
+    _volumeEnvelope = value.clamp(0.0, 1.0);
+    await _player.setVolume(_volumeEnvelope * _balancedGain(_playbackDetails));
+  }
+
+  Future<File> _balanceSettingsFile() async => File(
+    '${(await getApplicationDocumentsDirectory()).path}/dmusic_audio_settings.json',
+  );
+
+  Future<void> _loadBalanceSettings() async {
+    try {
+      final file = await _balanceSettingsFile();
+      if (await file.exists()) {
+        final data = jsonDecode(await file.readAsString());
+        _volumeBalanceEnabled =
+            data is Map && data['volumeBalanceEnabled'] == true;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setVolumeBalanceEnabled(bool enabled) {
+    final operation = _balanceSettingsQueue.then((_) async {
+      _volumeBalanceEnabled = enabled;
+      await _setVolume(_volumeEnvelope);
+      _eqController.add({'preset': _currentEqPreset, 'bands': _eqBands});
+      try {
+        await (await _balanceSettingsFile()).writeAsString(
+          jsonEncode({'volumeBalanceEnabled': enabled}),
+          flush: true,
+        );
+      } catch (_) {}
+    });
+    _balanceSettingsQueue = operation.catchError((Object _) {});
+    return operation;
+  }
+
+  Future<PlaybackDetails> _fileDetails(
+    Song song,
+    File file,
+    RealAudioInfo info,
+    PlaybackPath path,
+  ) async => PlaybackDetails(
+    songKey: song.key,
+    requestedQuality: path == PlaybackPath.download
+        ? _explicitRequestedQuality(song)
+        : _requestedQuality(song),
+    path: path,
+    info: info,
+    replayGain: await ReplayGain.read(file),
+  );
+
+  String _explicitRequestedQuality(Song song) {
+    final quality = song.audioUrlQuality?.trim() ?? '';
+    if (quality.isEmpty || quality == 'auto') return '';
+    return quality;
+  }
 
   String _requestedQuality(Song song) {
     final quality = song.audioUrlQuality;
@@ -175,15 +306,18 @@ class PlayerService {
   }
 
   Future<void> _adoptInput(_PlaybackInput? input) async {
-    final oldReleases = [
-      ?_releasePlaybackLease,
-      ..._retainedPlaybackLeases,
-    ];
+    _listening.breakProgress();
+    _listeningReady = input?.details != null;
+    final oldReleases = [?_releasePlaybackLease, ..._retainedPlaybackLeases];
     _retainedPlaybackLeases.clear();
     _activePlaybackSource = input?.source;
     _releasePlaybackLease = input?.release;
     _activeCachedPlayback = input?.cached;
-    for (final release in oldReleases) { await _releaseLease(release); }
+    _playbackDetails = input?.details;
+    _playbackDetailsController.add(playbackDetails);
+    for (final release in oldReleases) {
+      await _releaseLease(release);
+    }
   }
 
   Future<void> _stopSource({int? sessionId}) => _serializeNativeSource(() async {
@@ -200,11 +334,28 @@ class PlayerService {
   }
 
   Future<_PlaybackInput> _onlineInput(Song song, String url) async {
+    final details = PlaybackDetails(
+      songKey: song.key,
+      requestedQuality: _requestedQuality(song),
+      path: PlaybackPath.network,
+      provider: song.audioUrlSource ?? song.source,
+      info: MusicApi.verifiedAudioInfoFor(url),
+    );
     try {
-      final source = await PlaybackCacheService.instance.createSource(song, url);
-      return _PlaybackInput(UrlSource(source.uri.toString()), release: source.release);
+      final source = await PlaybackCacheService.instance.createSource(
+        song,
+        url,
+      );
+      return _PlaybackInput(
+        UrlSource(source.uri.toString()),
+        release: source.release,
+        details: details,
+      );
     } catch (_) {
-      return _PlaybackInput(UrlSource(url));
+      return _PlaybackInput(
+        UrlSource(url),
+        details: details,
+      );
     }
   }
 
@@ -214,11 +365,13 @@ class PlayerService {
     return operation;
   }
 
-  Future<void> _playSource(Source source, {
+  Future<void> _playSource(
+    Source source, {
     Duration? position,
     int? sessionId,
     Future<void> Function()? release,
     CachedPlayback? cached,
+    PlaybackDetails? details,
   }) {
     final session = sessionId ?? _playSessionId;
     return _serializeNativeSource(() async {
@@ -227,23 +380,48 @@ class PlayerService {
         return;
       }
       try {
-        await _player.play(source, position: position);
+        await _player.setVolume(_volumeEnvelope * _balancedGain(details));
+        if (session != _playSessionId) {
+          await _releaseLease(release);
+          return;
+        }
+        await _player
+            .play(source, position: position)
+            .timeout(const Duration(seconds: 15));
       } catch (_) {
         // Dart's Source is assigned before native preparation completes.
         // Retain both leases until a confirmed replacement or native release.
         if (release != null) _retainedPlaybackLeases.add(release);
         rethrow;
       }
-      await _adoptInput(_PlaybackInput(source, release: release, cached: cached));
-      _applyNativeEq();
+      await _adoptInput(
+        _PlaybackInput(
+          source,
+          release: release,
+          cached: cached,
+          details: details,
+        ),
+      );
+      if (_eqBands.any((g) => g != 0.0)) {
+        _applyNativeEq(_currentEqPreset, _eqBands, silent: true);
+      }
     });
   }
 
-  Future<void> _playOnlineSource(Song song, String url, {Duration? position}) async {
+  Future<void> _playOnlineSource(
+    Song song,
+    String url, {
+    Duration? position,
+  }) async {
     final session = _playSessionId;
     final input = await _onlineInput(song, url);
-    await _playSource(input.source, position: position, sessionId: session,
-        release: input.release);
+    await _playSource(
+      input.source,
+      position: position,
+      sessionId: session,
+      release: input.release,
+      details: input.details,
+    );
   }
 
   // 10段专业发烧均衡器（EQ）
@@ -279,19 +457,16 @@ class PlayerService {
 
   void setEqPreset(String name) {
     if (eqPresets.containsKey(name)) {
-      _currentEqPreset = name;
-      _eqBands = List<double>.from(eqPresets[name]!);
-      _eqController.add({'preset': _currentEqPreset, 'bands': _eqBands});
-      _applyNativeEq();
+      final nextBands = List<double>.from(eqPresets[name]!);
+      _applyNativeEq(name, nextBands);
     }
   }
 
   void setEqBand(int index, double gain) {
     if (index >= 0 && index < _eqBands.length) {
-      _eqBands[index] = gain.clamp(-12.0, 12.0);
-      _currentEqPreset = '自定义';
-      _eqController.add({'preset': _currentEqPreset, 'bands': _eqBands});
-      _applyNativeEq();
+      final nextBands = List<double>.from(_eqBands);
+      nextBands[index] = gain.clamp(-12.0, 12.0);
+      _applyNativeEq('自定义', nextBands);
     }
   }
 
@@ -299,10 +474,26 @@ class PlayerService {
     setEqPreset('纯净原声');
   }
 
-  Future<void> _applyNativeEq() async {
+  Future<void> _applyNativeEq(
+    String preset,
+    List<double> bands, {
+    bool silent = false,
+  }) async {
     try {
-      await _nativeChannel.invokeMethod('setEqualizerBands', {'gains': _eqBands});
+      final applied = await _nativeChannel.invokeMethod<bool>(
+        'setEqualizerBands',
+        {'gains': bands},
+      );
+      if (applied == true) {
+        _currentEqPreset = preset;
+        _eqBands = bands;
+        _eqController.add({'preset': _currentEqPreset, 'bands': List<double>.from(_eqBands)});
+        return;
+      }
     } catch (_) {}
+    if (!silent) {
+      _errorController.add('当前设备或播放引擎尚不支持内置均衡器调节');
+    }
   }
 
   Future<bool> openSystemEqualizer() async {
@@ -319,6 +510,9 @@ class PlayerService {
   }
 
   void togglePlayMode() {
+    _shuffleNextKey = null;
+    _preparedNextSong = null;
+    _preloadedSongId = null;
     switch (_playMode) {
       case PlayMode.listLoop:
         _playMode = PlayMode.singleLoop;
@@ -338,13 +532,21 @@ class PlayerService {
   }
 
   void setPlayMode(PlayMode mode) {
+    _shuffleNextKey = null;
+    _preparedNextSong = null;
+    _preloadedSongId = null;
     _playMode = mode;
     _playModeController.add(_playMode);
     _scheduleSavePlaybackState();
   }
 
   void toggleTranslation() {
-    _showTranslation = !_showTranslation;
+    setShowTranslation(!_showTranslation);
+  }
+
+  void setShowTranslation(bool value) {
+    if (_showTranslation == value) return;
+    _showTranslation = value;
     _showTranslationController.add(_showTranslation);
   }
 
@@ -403,6 +605,8 @@ class PlayerService {
   void clearPlaylist() {
     _playSessionId++;
     _playlist.clear();
+    _searchRenditionsByKey.clear();
+    _failedSearchRenditions.clear();
     _shuffleHistory.clear();
     _currentIndex = -1;
     _notifyPlaylist();
@@ -506,6 +710,7 @@ class PlayerService {
   }
 
   void _init() {
+    _balanceSettingsQueue = _loadBalanceSettings();
     // 显式配置 TimerPositionUpdater 替代默认的 FramePositionUpdater
     // 彻底解决手机灭屏熄屏时 Flutter UI 停止渲染 VSYNC 导致进度停止、预加载失效的问题
     _player.positionUpdater = TimerPositionUpdater(
@@ -537,15 +742,27 @@ class PlayerService {
 
     _playerSubscriptions.add(
       _player.onPlayerStateChanged.listen((state) {
+        _listening.breakProgress();
         if (state == PlayerState.playing) {
           _consecutiveErrors = 0;
           _setTransitioning(false);
+          if (_volumeEnvelope < 0.05) {
+            _fadeVolume(
+              from: _volumeEnvelope,
+              to: 1.0,
+              duration: const Duration(milliseconds: 200),
+            );
+          }
+        } else {
+          unawaited(flushListeningStats());
         }
         _stateController.add(state);
       }),
     );
     _playerSubscriptions.add(
       _player.onPositionChanged.listen((pos) {
+        if (_isTransitioning) return;
+        _recordListeningProgress(pos);
         _lastKnownPosition = pos;
         _positionController.add(pos);
         _scheduleSavePlaybackState();
@@ -556,7 +773,7 @@ class PlayerService {
           final seekTo = _pendingSeekPosition!;
           _pendingSeekPosition = null;
           try {
-            _player.seek(seekTo);
+            _seekNative(seekTo);
           } catch (_) {
             _pendingSeekPosition = seekTo;
           }
@@ -576,7 +793,7 @@ class PlayerService {
           final seekTo = _pendingSeekPosition!;
           _pendingSeekPosition = null;
           try {
-            _player.seek(seekTo);
+            _seekNative(seekTo);
           } catch (_) {
             _pendingSeekPosition = seekTo;
           }
@@ -607,6 +824,122 @@ class PlayerService {
         },
       ),
     );
+
+    _playerSubscriptions.add(
+      DatabaseService().downloadsStream.listen((downloads) {
+        if (_isAllDownloadsQueue) {
+          _syncQueueWithSourceList(downloads);
+        } else {
+          _refreshQueueMetadataFrom(downloads);
+        }
+      }),
+    );
+    _playerSubscriptions.add(
+      DatabaseService().playlistsStream.listen((playlists) {
+        final plId = _currentCustomPlaylistId;
+        if (plId == null) return;
+        final matched = playlists.where((p) => p.id == plId).firstOrNull;
+        if (matched != null) {
+          _syncQueueWithSourceList(matched.songs);
+        }
+      }),
+    );
+  }
+
+  void _refreshQueueMetadataFrom(List<Song> latestSongs) {
+    if (_playlist.isEmpty || latestSongs.isEmpty) return;
+    final latestByKey = {for (final s in latestSongs) s.key: s};
+    bool changed = false;
+    for (int i = 0; i < _playlist.length; i++) {
+      final cur = _playlist[i];
+      final latest = latestByKey[cur.key];
+      if (latest == null) continue;
+      final newLrc = (cur.lrcPath == null || cur.lrcPath!.isEmpty) &&
+              latest.lrcPath != null &&
+              latest.lrcPath!.isNotEmpty
+          ? latest.lrcPath
+          : cur.lrcPath;
+      final newLocal = (cur.localFilePath == null || cur.localFilePath!.isEmpty) &&
+              latest.localFilePath != null &&
+              latest.localFilePath!.isNotEmpty
+          ? latest.localFilePath
+          : cur.localFilePath;
+      if (newLrc != cur.lrcPath || newLocal != cur.localFilePath) {
+        _playlist[i] = cur.copyWith(lrcPath: newLrc, localFilePath: newLocal);
+        if (_currentSong?.key == cur.key) {
+          _currentSong = _playlist[i];
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      _notifyPlaylist();
+    }
+  }
+
+  void _syncQueueWithSourceList(List<Song> latestSongs) {
+    if (_playlist.isEmpty || latestSongs.isEmpty) return;
+    final existingKeys = _playlist.map((s) => s.key).toSet();
+    final added = latestSongs.where((s) => !existingKeys.contains(s.key)).toList();
+    _refreshQueueMetadataFrom(latestSongs);
+    if (added.isEmpty) return;
+
+    _playlist.insertAll(0, added);
+    final curKey = _currentSong?.key;
+    if (curKey != null) {
+      final newIdx = _playlist.indexWhere((s) => s.key == curKey);
+      if (newIdx != -1) {
+        _currentIndex = newIdx;
+      }
+    } else if (_currentIndex >= 0) {
+      _currentIndex += added.length;
+    }
+    _notifyPlaylist();
+    _scheduleSavePlaybackState();
+  }
+
+  Future<void> flushListeningStats() => _listening.flush();
+
+  void _recordListeningProgress(Duration position) {
+    final details = playbackDetails;
+    if (!isPlaying || !_listeningReady || _isTransitioning ||
+        _pendingSeekPosition != null || _listeningNativeChanges > 0 ||
+        details == null) {
+      _listening.breakProgress();
+      return;
+    }
+    final info = details.info;
+    var quality = '未确认';
+    if (info != null && info.isValid) {
+      if (info.isLossless) {
+        quality = '${info.format} 无损';
+      } else if (info.bitrateKbps > 0) {
+        quality = '${info.bitrateKbps}k';
+      }
+    }
+    _listening.observe(
+      position: position,
+      duration: _currentDuration,
+      rate: _playbackRate,
+      source: switch (details.path) {
+        PlaybackPath.download => ListeningSource.download,
+        PlaybackPath.cache => ListeningSource.cache,
+        PlaybackPath.network => ListeningSource.network,
+      },
+      quality: quality,
+      requestedQuality: details.requestedQuality,
+    );
+  }
+
+  Future<void> _seekNative(Duration position) async {
+    _listeningNativeChanges++;
+    _listening.breakProgress();
+    try {
+      await _player.seek(position);
+    } finally {
+      _listeningNativeChanges--;
+      _listening.breakProgress();
+    }
   }
 
   void _cancelStallWatchdog() {
@@ -661,7 +994,11 @@ class PlayerService {
         }
         _stallSeconds += 2;
         final quality = _requestedQuality(song);
-        final nextStage = _stallSeconds >= 12 ? 2 : _stallSeconds >= 6 ? 1 : 0;
+        final nextStage = _stallSeconds >= 12
+            ? 2
+            : _stallSeconds >= 6
+            ? 1
+            : 0;
         if (nextStage > recoveryStage) {
           recoveryStage = nextStage;
           final cached = _activeCachedPlayback;
@@ -686,9 +1023,10 @@ class PlayerService {
                 );
           if (!isCurrent()) return;
           if (url != null && url.isNotEmpty) {
+            candidate.audioUrlQuality = quality;
             await _stopSource();
             if (!isCurrent()) return;
-            await _player.setVolume(1.0);
+            await _setVolume(1.0);
             if (!isCurrent()) return;
             await _playOnlineSource(candidate, url);
             if (!isCurrent()) return;
@@ -727,15 +1065,34 @@ class PlayerService {
           nextSong.localFilePath == null) {
         _isPreloading = true;
         _preloadedSongId = nextSong.key;
+        final session = _playSessionId;
         (() async {
-          final cached = await _findCached(nextSong, _requestedQuality(nextSong));
-          if (cached != null) {
-            await _releaseLease(cached.release);
-            return;
-          }
-          await MusicApi.resolveAudioUrl(nextSong.copyWith(),
-              targetQuality: _requestedQuality(nextSong), forPlayback: true);
-        })()
+              final cached = await _findCached(
+                nextSong,
+                _requestedQuality(nextSong),
+              );
+              if (cached != null) {
+                await _releaseLease(cached.release);
+                return;
+              }
+              if (!await PlaybackCacheService.instance.mayPreloadNetwork()) {
+                return;
+              }
+              if (session != _playSessionId) return;
+              final prepared = nextSong.copyWith();
+              final url = await MusicApi.resolveAudioUrl(
+                prepared,
+                targetQuality: _requestedQuality(nextSong),
+                forPlayback: true,
+              );
+              if (session == _playSessionId &&
+                  _peekNextSong()?.key == nextSong.key &&
+                  url != null &&
+                  MusicApi.verifiedAudioInfoFor(url) != null) {
+                prepared.audioUrlQuality = _requestedQuality(nextSong);
+                _preparedNextSong = prepared;
+              }
+            })()
             .then((_) {
               _isPreloading = false;
             })
@@ -751,11 +1108,18 @@ class PlayerService {
     if (_playlist.length == 1) return _playlist[0];
     if (_playMode == PlayMode.singleLoop) return _currentSong;
     if (_playMode == PlayMode.shuffle) {
+      final reserved = _playlist.indexWhere(
+        (song) => song.key == _shuffleNextKey,
+      );
+      if (reserved >= 0 && reserved != _currentIndex) {
+        return _playlist[reserved];
+      }
       final rand = Random();
       int nextIdx = rand.nextInt(_playlist.length);
       if (nextIdx == _currentIndex && _playlist.length > 1) {
         nextIdx = (nextIdx + 1) % _playlist.length;
       }
+      _shuffleNextKey = _playlist[nextIdx].key;
       return _playlist[nextIdx];
     }
     final nextIdx = (_currentIndex + 1) % _playlist.length;
@@ -777,13 +1141,13 @@ class PlayerService {
       if (currentToken != _fadeToken) return;
       final vol = (from + stepDelta * i).clamp(0.0, 1.0);
       try {
-        await _player.setVolume(vol);
+        await _setVolume(vol);
       } catch (_) {}
       await Future.delayed(Duration(milliseconds: stepDuration));
     }
     if (currentToken == _fadeToken) {
       try {
-        await _player.setVolume(to);
+        await _setVolume(to);
       } catch (_) {}
     }
   }
@@ -791,6 +1155,11 @@ class PlayerService {
   void _handleSongComplete() async {
     _cancelStallWatchdog();
     if (_currentSong == null || _isTransitioning) return;
+    if (_listeningReady &&
+        _listeningNativeChanges == 0 &&
+        _pendingSeekPosition == null) {
+      _listening.markNaturalCompletion();
+    }
 
     if (_sleepAfterCurrentSong) {
       cancelSleepTimer();
@@ -800,17 +1169,36 @@ class PlayerService {
 
     if (_playMode == PlayMode.singleLoop) {
       // 单曲循环：直接重新起播当前曲目
-      await playSong(_currentSong!);
+      _failedSearchRenditions.clear();
+      await _playSong(_currentSong!, singleRepeat: true);
     } else {
       // 列表循环 / 随机播放：自动顺延切播下一首曲目
-      playNext();
+      _advancePlayback();
     }
   }
 
-  void setPlaylist(List<Song> list, {int startIndex = 0, String? playlistId}) {
+  void setPlaylist(
+    List<Song> list, {
+    int startIndex = 0,
+    String? playlistId,
+    bool syncWithDownloads = false,
+    Iterable<List<Song>> searchRenditions = const [],
+  }) {
     _playlist = List.from(list);
+    _searchRenditionsByKey.clear();
+    _failedSearchRenditions.clear();
+    for (final group in searchRenditions) {
+      final members = {
+        for (final song in group) song.key: song,
+      }.values.toList(growable: false);
+      if (members.length < 2) continue;
+      for (final song in members) {
+        _searchRenditionsByKey[song.key] = members;
+      }
+    }
     _shuffleHistory.clear();
     _currentCustomPlaylistId = playlistId;
+    _isAllDownloadsQueue = syncWithDownloads && playlistId == null;
     _notifyPlaylist();
     if (_playlist.isEmpty) {
       _currentIndex = -1;
@@ -821,55 +1209,145 @@ class PlayerService {
     playSong(_playlist[targetIndex]);
   }
 
-  Future<void> _loadLyrics(Song song) async {
+  Future<void> reloadCurrentLyrics() async {
+    final song = _currentSong;
+    if (song == null) return;
+    await _loadLyrics(song, forceRefresh: true);
+  }
+
+  Future<void> _loadLyrics(Song song, {bool forceRefresh = false}) async {
     final int lyricSession = ++_lyricSessionId;
     _currentLyrics = [];
     _lyricsController.add(_currentLyrics);
+    _isLoadingLyrics = true;
+    _lyricsLoadingController.add(true);
 
-    String? lrcText;
-    String? transLrcText;
+    try {
+      String? lrcText;
+      String? transLrcText;
+      bool loadedFromLocalFile = false;
 
-    if (song.lrcPath != null) {
-      final f = File(song.lrcPath!);
-      if (f.existsSync()) {
-        try {
-          lrcText = await f.readAsString();
-        } catch (_) {}
+      String? resolvedAudioPath = song.localFilePath;
+      String targetDbKey = song.key;
+      if (resolvedAudioPath == null || resolvedAudioPath.isEmpty) {
+        final dlMatch = DatabaseService().checkDownloadStatus(song);
+        if (dlMatch.isExact && dlMatch.matchedSong?.localFilePath != null) {
+          resolvedAudioPath = dlMatch.matchedSong!.localFilePath;
+          targetDbKey = dlMatch.matchedSong!.key;
+        }
       }
-    }
-    if (lyricSession != _lyricSessionId) return;
 
-    if (lrcText == null || lrcText.isEmpty) {
-      lrcText = song.lyric;
-      transLrcText = song.transLyric;
-    }
-    if (lrcText == null || lrcText.isEmpty) {
-      lrcText = await MusicApi.fetchLyric(song);
-      transLrcText = song.transLyric;
-    }
-    if (lyricSession != _lyricSessionId) return;
+      if (!forceRefresh) {
+        final existingLrcPath = DatabaseService.resolveExistingLocalLyricPath(
+          resolvedAudioPath != null && resolvedAudioPath.isNotEmpty
+              ? song.copyWith(localFilePath: resolvedAudioPath)
+              : song,
+        );
+        if (existingLrcPath != null) {
+          final f = File(existingLrcPath);
+          if (f.existsSync()) {
+            try {
+              lrcText = await f.readAsString();
+              if (lrcText.isNotEmpty) {
+                loadedFromLocalFile = true;
+                if (song.lrcPath != existingLrcPath) {
+                  unawaited(_persistLocalLyricPath(targetDbKey, existingLrcPath));
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        if (lyricSession != _lyricSessionId) return;
 
-    _rawLyricText = lrcText;
-    _rawTransLyricText = transLrcText;
-    _lyricOffsetMs = 0;
-    _lyricOffsetController.add(0);
+        if (lrcText == null || lrcText.isEmpty) {
+          lrcText = song.lyric;
+          transLrcText = song.transLyric;
+        }
+      }
 
-    if (lrcText != null && lrcText.isNotEmpty) {
-      _currentLyrics = LyricParser.parse(
-        lrcText,
-        transLrcText: transLrcText,
-        offsetMs: _lyricOffsetMs,
-      );
+      if (lrcText == null || lrcText.isEmpty) {
+        final fetchTarget = forceRefresh
+            ? song.copyWith(lyric: '', transLyric: '')
+            : song;
+        lrcText = await MusicApi.fetchLyric(fetchTarget);
+        transLrcText = fetchTarget.transLyric;
+        if (lrcText != null && lrcText.isNotEmpty) {
+          song.lyric = lrcText;
+          if (transLrcText != null && transLrcText.isNotEmpty) {
+            song.transLyric = transLrcText;
+          }
+        }
+      }
+      if (lyricSession != _lyricSessionId) return;
+
+      if (!loadedFromLocalFile &&
+          lrcText != null &&
+          lrcText.isNotEmpty &&
+          resolvedAudioPath != null &&
+          resolvedAudioPath.isNotEmpty) {
+        unawaited(_cacheLyricForLocalSong(targetDbKey, resolvedAudioPath, lrcText));
+      }
+
+      _rawLyricText = lrcText;
+      _rawTransLyricText = transLrcText;
+      _lyricOffsetMs = 0;
+      _lyricOffsetController.add(0);
+
+      if (lrcText != null && lrcText.isNotEmpty) {
+        _currentLyrics = LyricParser.parse(
+          lrcText,
+          transLrcText: transLrcText,
+          offsetMs: _lyricOffsetMs,
+        );
+        if (lyricSession == _lyricSessionId) {
+          _lyricsController.add(_currentLyrics);
+        }
+      }
+    } finally {
       if (lyricSession == _lyricSessionId) {
-        _lyricsController.add(_currentLyrics);
+        _isLoadingLyrics = false;
+        _lyricsLoadingController.add(false);
       }
     }
   }
 
-  Future<void> setPlaybackRate(double rate) async {
-    _playbackRate = rate;
+  Future<void> _persistLocalLyricPath(String songKey, String lrcPath) async {
     try {
-      await _player.setPlaybackRate(rate);
+      await DatabaseService().updateSongLyricPath(songKey, lrcPath);
+      if (_currentSong?.key == songKey && _currentSong?.lrcPath != lrcPath) {
+        _currentSong = _currentSong!.copyWith(lrcPath: lrcPath);
+      }
+      final idx = _playlist.indexWhere((s) => s.key == songKey);
+      if (idx != -1 && _playlist[idx].lrcPath != lrcPath) {
+        _playlist[idx] = _playlist[idx].copyWith(lrcPath: lrcPath);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _cacheLyricForLocalSong(
+    String songKey,
+    String audioPath,
+    String lrcText,
+  ) async {
+    try {
+      final audioFile = File(audioPath);
+      if (!await audioFile.exists()) return;
+      final dotIdx = audioPath.lastIndexOf('.');
+      final sepIdx = audioPath.lastIndexOf(RegExp(r'[/\\]'));
+      if (dotIdx <= sepIdx) return;
+      final lrcPath = '${audioPath.substring(0, dotIdx)}.lrc';
+      final lrcFile = File(lrcPath);
+      await lrcFile.writeAsString(lrcText);
+      await _persistLocalLyricPath(songKey, lrcPath);
+    } catch (_) {}
+  }
+
+  Future<void> setPlaybackRate(double rate) async {
+    final normalized = ((rate * 10).round() / 10.0).clamp(0.5, 3.0);
+    _listening.breakProgress();
+    _playbackRate = normalized;
+    try {
+      await _player.setPlaybackRate(normalized);
     } catch (_) {}
   }
 
@@ -918,18 +1396,83 @@ class PlayerService {
 
   void _handlePlayError(Song song, String reason) {
     _cancelStallWatchdog();
+    _listening.abandonPlayback();
     _setTransitioning(false);
-    _consecutiveErrors++;
     _errorController.add('《${song.name}》$reason');
+    if (_tryNextSearchRendition(song)) return;
+    _consecutiveErrors++;
     if (_consecutiveErrors < min(5, _playlist.length) && _playlist.length > 1) {
-      playNext();
+      _advancePlayback();
     } else {
       _consecutiveErrors = 0;
       pause(); // 熔断保护：整队连续失败时主动暂停，避免死循环切歌
     }
   }
 
-  Future<void> playSong(Song song, {Duration? initialPosition}) async {
+  bool _tryNextSearchRendition(Song failed) {
+    final group = _searchRenditionsByKey[failed.key];
+    if (group == null ||
+        _currentIndex < 0 ||
+        _currentIndex >= _playlist.length ||
+        _playlist[_currentIndex].key != failed.key) {
+      return false;
+    }
+    _failedSearchRenditions.add(failed.key);
+    final from = group.indexWhere((song) => song.key == failed.key);
+    for (var offset = 1; offset < group.length; offset++) {
+      final candidate = group[(from + offset) % group.length];
+      if (_failedSearchRenditions.contains(candidate.key) ||
+          _playlist.any((song) => song.key == candidate.key)) {
+        continue;
+      }
+      // Keep the aggregate's queue slot so success still advances to the
+      // following row, rather than enqueueing each rendition as its own song.
+      _playlist[_currentIndex] = candidate;
+      unawaited(_playSong(candidate));
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> playSong(Song song, {Duration? initialPosition}) {
+    _failedSearchRenditions.clear();
+    return _playSong(song, initialPosition: initialPosition);
+  }
+
+  Future<void> _playSong(
+    Song song, {
+    Duration? initialPosition,
+    bool continueListening = false,
+    bool singleRepeat = false,
+  }) async {
+    unawaited(flushListeningStats());
+    _listeningReady = false;
+    final playlistId = _currentCustomPlaylistId;
+    final playlist = playlistId == null
+        ? null
+        : DatabaseService().playlists
+              .where((list) => list.id == playlistId)
+              .firstOrNull;
+    final fromCustomPlaylist =
+        playlist?.songs.any((entry) => entry.key == song.key) ?? false;
+    final listeningPlaylist = fromCustomPlaylist
+        ? playlist
+        : null;
+    _listening.begin(
+      song.key,
+      song.name,
+      song.artist,
+      album: song.album,
+      coverUrl: song.coverUrl,
+      playlistId: listeningPlaylist?.id,
+      playlistName: listeningPlaylist?.name ?? '',
+      continuing: continueListening,
+      startedMidTrack: initialPosition != null && initialPosition > Duration.zero,
+      singleRepeat: singleRepeat,
+    );
+    final prepared = _preparedNextSong;
+    _preparedNextSong = null;
+    _shuffleNextKey = null;
     final int sessionId = ++_playSessionId;
     _qualitySwitchInProgress = false;
     _setTransitioning(true);
@@ -942,7 +1485,16 @@ class PlayerService {
 
     try {
       // 智能本地已有感知 (建议1)：若当前曲目未附带本地路径，优先比对曲库已下载文件实现零网络开销秒播
-      Song playableSong = song.copyWith();
+      await _balanceSettingsQueue;
+      if (sessionId != _playSessionId) return;
+      final usePrepared =
+          prepared != null &&
+          prepared.key == song.key &&
+          prepared.audioUrlQuality == _requestedQuality(song) &&
+          !prepared.isAudioUrlExpired &&
+          prepared.durationSeconds == song.durationSeconds &&
+          MusicApi.verifiedAudioInfoFor(prepared.audioUrl ?? '') != null;
+      Song playableSong = usePrepared ? prepared.copyWith() : song.copyWith();
       RealAudioInfo? localAudioInfo;
       if (playableSong.localFilePath == null ||
           !File(playableSong.localFilePath!).existsSync()) {
@@ -960,7 +1512,11 @@ class PlayerService {
               playableSong = song.copyWith(
                 localFilePath: match.matchedSong!.localFilePath,
                 lrcPath: match.matchedSong!.lrcPath,
-                quality: Song.cleanQuality(info.qualityLabel.isNotEmpty ? info.qualityLabel : song.quality),
+                quality: Song.cleanQuality(
+                  info.qualityLabel.isNotEmpty
+                      ? info.qualityLabel
+                      : song.quality,
+                ),
                 isLossless: info.isLossless,
                 fileSizeBytes: info.fileSizeBytes,
               );
@@ -976,10 +1532,15 @@ class PlayerService {
             durationSeconds: playableSong.durationSeconds,
           );
           if (sessionId != _playSessionId) return;
-          if (info.isValid && info.matchesDuration(playableSong.durationSeconds)) {
+          if (info.isValid &&
+              info.matchesDuration(playableSong.durationSeconds)) {
             localAudioInfo = info;
             playableSong = playableSong.copyWith(
-              quality: Song.cleanQuality(info.qualityLabel.isNotEmpty ? info.qualityLabel : playableSong.quality),
+              quality: Song.cleanQuality(
+                info.qualityLabel.isNotEmpty
+                    ? info.qualityLabel
+                    : playableSong.quality,
+              ),
               isLossless: info.isLossless,
               fileSizeBytes: info.fileSizeBytes,
             );
@@ -987,13 +1548,22 @@ class PlayerService {
         }
       }
 
-      // 若当前正在播放，执行快速淡出
+      // 若当前正在播放，执行快速淡出并暂停旧音轨，防止静音空跑推动新歌进度条
       if (_player.state == PlayerState.playing) {
         await _fadeVolume(
           from: 1.0,
           to: 0.0,
           duration: const Duration(milliseconds: 150),
         );
+        if (sessionId != _playSessionId) return;
+        try {
+          await _serializeNativeSource(() async {
+            if (sessionId == _playSessionId &&
+                _player.state == PlayerState.playing) {
+              await _player.pause();
+            }
+          });
+        } catch (_) {}
       }
       if (sessionId != _playSessionId) return;
 
@@ -1047,11 +1617,18 @@ class PlayerService {
       // 1. 若为本地已下载文件，优先以离线模式点播
       if (localAudioInfo != null && playableSong.localFilePath != null) {
         try {
-          await _player.setVolume(0.0);
+          await _setVolume(0.0);
           if (sessionId != _playSessionId) return;
           await _playSource(
             DeviceFileSource(playableSong.localFilePath!),
             position: _pendingSeekPosition,
+            sessionId: sessionId,
+            details: await _fileDetails(
+              playableSong,
+              File(playableSong.localFilePath!),
+              localAudioInfo,
+              PlaybackPath.download,
+            ),
           );
           if (sessionId != _playSessionId) return;
           if (_playbackRate != 1.0) {
@@ -1067,7 +1644,7 @@ class PlayerService {
             final seekTo = _pendingSeekPosition!;
             _pendingSeekPosition = null;
             try {
-              await _player.seek(seekTo);
+              await _seekNative(seekTo);
             } catch (_) {
               _pendingSeekPosition = seekTo;
             }
@@ -1106,37 +1683,62 @@ class PlayerService {
       if (cached != null) {
         var handedToPlayer = false;
         try {
-          await _player.setVolume(0.0);
+          await _setVolume(0.0);
           if (sessionId != _playSessionId) return;
           handedToPlayer = true;
-          await _playSource(DeviceFileSource(cached.file.path),
-              position: _pendingSeekPosition, sessionId: sessionId,
-              release: cached.release, cached: cached);
+          await _playSource(
+            DeviceFileSource(cached.file.path),
+            position: _pendingSeekPosition,
+            sessionId: sessionId,
+            release: cached.release,
+            cached: cached,
+            details: await _fileDetails(
+              playableSong,
+              cached.file,
+              cached.info,
+              PlaybackPath.cache,
+            ),
+          );
           if (sessionId != _playSessionId) return;
-          playableSong = cached.song.copyWith(audioUrlQuality: requestedQuality);
+          playableSong = cached.song.copyWith(
+            audioUrlQuality: requestedQuality,
+          );
           _currentSong = playableSong;
           _playlist[_currentIndex] = playableSong;
           _songController.add(playableSong);
           _notifyPlaylist();
           _startStallWatchdog(playableSong);
-          if (_playbackRate != 1.0) await _player.setPlaybackRate(_playbackRate);
+          if (_playbackRate != 1.0) {
+            await _player.setPlaybackRate(_playbackRate);
+          }
           _setTransitioning(false);
-          _fadeVolume(from: 0.0, to: 1.0,
-              duration: const Duration(milliseconds: 250));
+          _fadeVolume(
+            from: 0.0,
+            to: 1.0,
+            duration: const Duration(milliseconds: 250),
+          );
           _scheduleSavePlaybackState(force: true);
           return;
         } catch (_) {
           if (sessionId != _playSessionId) return;
-          try { await PlaybackCacheService.instance.invalidate(cached.key); } catch (_) {}
+          try {
+            await PlaybackCacheService.instance.invalidate(cached.key);
+          } catch (_) {}
         } finally {
           if (!handedToPlayer) await _releaseLease(cached.release);
         }
       }
-      String? url = await MusicApi.resolveAudioUrl(
-        playableSong,
-        targetQuality: requestedQuality,
-        forPlayback: true,
-      );
+      // A prepared URL already passed byte inspection. Its short-lived verified
+      // cache entry is required above, so handoff avoids a second network probe.
+      String? url =
+          usePrepared &&
+              MusicApi.verifiedAudioInfoFor(playableSong.audioUrl ?? '') != null
+          ? playableSong.audioUrl
+          : await MusicApi.resolveAudioUrl(
+              playableSong,
+              targetQuality: requestedQuality,
+              forPlayback: true,
+            );
       if (sessionId != _playSessionId) return;
       if (url == null || url.isEmpty) {
         final fallback = await MusicApi.resolveCrossSource(
@@ -1157,13 +1759,19 @@ class PlayerService {
         return;
       }
 
+      // Resolution may return a different tier; keep the request independent.
+      playableSong.audioUrlQuality = requestedQuality;
       // 启动防卡在00:00的超时自愈看门狗哨兵
       _startStallWatchdog(playableSong);
 
       try {
-        await _player.setVolume(0.0);
+        await _setVolume(0.0);
         if (sessionId != _playSessionId) return;
-        await _playOnlineSource(playableSong, url, position: _pendingSeekPosition);
+        await _playOnlineSource(
+          playableSong,
+          url,
+          position: _pendingSeekPosition,
+        );
         if (sessionId != _playSessionId) return;
         _songController.add(playableSong);
         _notifyPlaylist();
@@ -1180,7 +1788,7 @@ class PlayerService {
           final seekTo = _pendingSeekPosition!;
           _pendingSeekPosition = null;
           try {
-            await _player.seek(seekTo);
+            await _seekNative(seekTo);
           } catch (_) {
             _pendingSeekPosition = seekTo;
           }
@@ -1198,10 +1806,12 @@ class PlayerService {
           );
           if (sessionId != _playSessionId) return;
           if (refreshedUrl != null && refreshedUrl.isNotEmpty) {
-            await _player.setVolume(0.0);
+            playableSong.audioUrlQuality = requestedQuality;
+            await _setVolume(0.0);
             if (sessionId != _playSessionId) return;
             await _playOnlineSource(
-              playableSong, refreshedUrl,
+              playableSong,
+              refreshedUrl,
               position: _pendingSeekPosition,
             );
             if (sessionId != _playSessionId) return;
@@ -1221,7 +1831,7 @@ class PlayerService {
               final seekTo = _pendingSeekPosition!;
               _pendingSeekPosition = null;
               try {
-                await _player.seek(seekTo);
+                await _seekNative(seekTo);
               } catch (_) {
                 _pendingSeekPosition = seekTo;
               }
@@ -1240,10 +1850,12 @@ class PlayerService {
           );
           if (sessionId != _playSessionId) return;
           if (fallback != null && fallback.isNotEmpty) {
-            await _player.setVolume(0.0);
+            playableSong.audioUrlQuality = requestedQuality;
+            await _setVolume(0.0);
             if (sessionId != _playSessionId) return;
             await _playOnlineSource(
-              playableSong, fallback,
+              playableSong,
+              fallback,
               position: _pendingSeekPosition,
             );
             if (sessionId != _playSessionId) return;
@@ -1263,7 +1875,7 @@ class PlayerService {
               final seekTo = _pendingSeekPosition!;
               _pendingSeekPosition = null;
               try {
-                await _player.seek(seekTo);
+                await _seekNative(seekTo);
               } catch (_) {
                 _pendingSeekPosition = seekTo;
               }
@@ -1322,8 +1934,17 @@ class PlayerService {
       );
       final cached = await _findCached(updatedSong, quality);
       if (cached != null) {
-        input = _PlaybackInput(DeviceFileSource(cached.file.path),
-            release: cached.release, cached: cached);
+        input = _PlaybackInput(
+          DeviceFileSource(cached.file.path),
+          release: cached.release,
+          cached: cached,
+          details: await _fileDetails(
+            updatedSong,
+            cached.file,
+            cached.info,
+            PlaybackPath.cache,
+          ),
+        );
         updatedSong = cached.song.copyWith(audioUrlQuality: quality);
       } else {
         final newUrl = await MusicApi.resolveAudioUrl(
@@ -1334,6 +1955,7 @@ class PlayerService {
         );
         if (!isCurrent()) throw StateError('歌曲已切换');
         if (newUrl == null || newUrl.isEmpty) throw StateError('所选音质暂无可用音源');
+        updatedSong.audioUrlQuality = quality;
         input = await _onlineInput(updatedSong, newUrl);
       }
       if (!isCurrent()) throw StateError('歌曲已切换');
@@ -1344,6 +1966,8 @@ class PlayerService {
         var sourceAccepted = false;
         var rollbackAttempted = false;
         var restored = false;
+        _listeningNativeChanges++;
+        _listening.breakProgress();
         try {
           if (wasPlaying) await _player.pause();
           if (!isCurrent()) throw StateError('歌曲已切换');
@@ -1351,8 +1975,11 @@ class PlayerService {
           await _player.setSource(input!.source);
           sourceAccepted = true;
           if (!isCurrent()) throw StateError('歌曲已切换');
-          await _player.seek(position);
+          await _seekNative(position);
           if (!isCurrent()) throw StateError('歌曲已切换');
+          await _player.setVolume(
+            _volumeEnvelope * _balancedGain(input.details),
+          );
           if (wasPlaying) await _player.resume();
           if (!isCurrent()) throw StateError('歌曲已切换');
         } catch (_) {
@@ -1362,8 +1989,9 @@ class PlayerService {
                 rollbackAttempted = true;
                 await _player.setSource(previousSource);
                 restored = true;
-                if (isCurrent()) await _player.seek(position);
+                if (isCurrent()) await _seekNative(position);
               }
+              if (isCurrent()) await _setVolume(_volumeEnvelope);
               if (isCurrent() && wasPlaying) await _player.resume();
             } catch (_) {
               if (isCurrent()) _isRestoredSession = true;
@@ -1371,14 +1999,19 @@ class PlayerService {
           }
           rethrow;
         } finally {
+          _listeningNativeChanges--;
           // A retired request still owns its native source until the queued
           // replacement/pause runs. Never close that source's proxy early.
           if (sourceAccepted && !rollbackAttempted) {
             handedToPlayer = true;
             await _adoptInput(input!);
-          } else if (sourceChanged && !restored && input!.release != null) {
-            handedToPlayer = true;
-            _retainedPlaybackLeases.add(input.release!);
+          } else if (sourceChanged && !restored) {
+            _playbackDetails = null;
+            _playbackDetailsController.add(null);
+            if (input!.release != null) {
+              handedToPlayer = true;
+              _retainedPlaybackLeases.add(input.release!);
+            }
           }
         }
       });
@@ -1437,7 +2070,7 @@ class PlayerService {
     });
     if (session != _playSessionId) return;
     try {
-      await _player.setVolume(1.0);
+      await _setVolume(1.0);
     } catch (_) {}
     _scheduleSavePlaybackState(force: true);
   }
@@ -1449,14 +2082,16 @@ class PlayerService {
     _qualitySwitchInProgress = false;
     if (_isRestoredSession || _player.state != PlayerState.paused) {
       _isRestoredSession = false;
-      await playSong(
+      _failedSearchRenditions.clear();
+      await _playSong(
         _currentSong!,
         initialPosition: _pendingSeekPosition ?? _lastKnownPosition,
+        continueListening: true,
       );
       return;
     }
     try {
-      await _player.setVolume(0.0);
+      await _setVolume(0.0);
     } catch (_) {}
     await _serializeNativeSource(() => _player.resume());
     _fadeVolume(
@@ -1468,6 +2103,7 @@ class PlayerService {
   }
 
   Future<void> stop() async {
+    _listening.abandonPlayback();
     final session = ++_playSessionId;
     _qualitySwitchInProgress = false;
     _cancelStallWatchdog();
@@ -1482,6 +2118,7 @@ class PlayerService {
 
   Future<void> seek(Duration pos) async {
     if (_currentSong == null) return;
+    _listening.markUserSeek();
 
     // 限制 seek 范围，防止超过总时长触发底层完播跳下一首
     Duration target = pos;
@@ -1509,7 +2146,7 @@ class PlayerService {
 
     try {
       _pendingSeekPosition = null;
-      await _player.seek(target);
+      await _seekNative(target);
       WidgetService().syncWidget();
     } catch (_) {
       _pendingSeekPosition = target;
@@ -1517,9 +2154,15 @@ class PlayerService {
   }
 
   void playNext() {
+    if (_playlist.isNotEmpty) _listening.markManualSkip();
+    _advancePlayback();
+  }
+
+  void _advancePlayback() {
     if (_playlist.isEmpty) return;
     if (_playlist.length == 1) {
-      if (_playMode == PlayMode.sequentialPlaylists && _advanceToNextSequentialPlaylist()) {
+      if (_playMode == PlayMode.sequentialPlaylists &&
+          _advanceToNextSequentialPlaylist()) {
         return;
       }
       playSong(_playlist[0]);
@@ -1539,12 +2182,8 @@ class PlayerService {
           _shuffleHistory.removeAt(0);
         }
       }
-      final rand = Random();
-      int nextIdx = rand.nextInt(_playlist.length);
-      if (nextIdx == _currentIndex) {
-        nextIdx = (nextIdx + 1 + rand.nextInt(_playlist.length - 1)) % _playlist.length;
-      }
-      _currentIndex = nextIdx;
+      final next = _peekNextSong();
+      _currentIndex = _playlist.indexWhere((song) => song.key == next?.key);
     } else {
       _currentIndex = (_currentIndex + 1) % _playlist.length;
     }
@@ -1583,6 +2222,7 @@ class PlayerService {
 
   void playPrev() {
     if (_playlist.isEmpty) return;
+    _listening.markManualSkip();
     if (_playlist.length == 1) {
       playSong(_playlist[0]);
       return;
@@ -1609,7 +2249,7 @@ class PlayerService {
   Future<void> savePlaybackStateNow() async {
     _saveDebounceTimer?.cancel();
     _saveDebounceTimer = null;
-    await _savePlaybackStateToFile();
+    await Future.wait([_savePlaybackStateToFile(), flushListeningStats()]);
   }
 
   void _scheduleSavePlaybackState({bool force = false}) {
@@ -1642,6 +2282,7 @@ class PlayerService {
         'currentIndex': _currentIndex,
         'playModeIndex': _playMode.index,
         'customPlaylistId': _currentCustomPlaylistId,
+        'isAllDownloadsQueue': _isAllDownloadsQueue,
         'timestamp': DateTime.now().millisecondsSinceEpoch,
       };
       await file.writeAsString(jsonEncode(data), flush: true);
@@ -1688,8 +2329,11 @@ class PlayerService {
         _playModeController.add(_playMode);
       }
       _currentCustomPlaylistId = map['customPlaylistId'] as String?;
+      _isAllDownloadsQueue = map['isAllDownloadsQueue'] == true;
 
       // 2. 恢复播放队列
+      _searchRenditionsByKey.clear();
+      _failedSearchRenditions.clear();
       if (restoredPlaylist.isNotEmpty) {
         _playlist = restoredPlaylist;
         _currentIndex = restoredIdx;
@@ -1741,6 +2385,7 @@ class PlayerService {
     _sleepCountdownTimer?.cancel();
     await _nativeSourceQueue;
     await _player.dispose();
+    await flushListeningStats();
     await _adoptInput(null);
     await PlaybackCacheService.instance.dispose();
     for (final subscription in _playerSubscriptions) {
@@ -1749,6 +2394,7 @@ class PlayerService {
     await Future.wait([
       _sleepTimerController.close(),
       _lyricsController.close(),
+      _lyricsLoadingController.close(),
       _lyricOffsetController.close(),
       _showTranslationController.close(),
       _playlistController.close(),
@@ -1760,6 +2406,7 @@ class PlayerService {
       _songController.close(),
       _errorController.close(),
       _transitioningController.close(),
+      _playbackDetailsController.close(),
     ]);
   }
 }

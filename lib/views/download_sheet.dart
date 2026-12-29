@@ -472,7 +472,7 @@ class DownloadSheet {
                     ),
                     onPressed: () {
                       Navigator.pop(ctx);
-                      _executeBatchDownload(context, songs, preferLossless: true, skipExisting: skipExisting);
+                      _executeBatchDownload(context, songs, preferLossless: true, targetQuality: 'flac', skipExisting: skipExisting);
                     },
                   ),
                   const SizedBox(height: 10),

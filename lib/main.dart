@@ -2,29 +2,41 @@ import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'models/song.dart';
 import 'models/search_preferences.dart';
 import 'services/music_api.dart';
 import 'services/player_service.dart';
 import 'services/download_service.dart';
+import 'services/rendition_preference_service.dart';
 import 'services/database_service.dart';
 import 'services/widget_service.dart';
+import 'services/fallback_cover_service.dart';
 import 'services/background_audio_handler.dart';
 import 'views/player_bottom_sheet.dart';
 import 'views/library_tab.dart';
+import 'views/app_settings_sheet.dart';
 import 'views/converter_tab.dart';
 import 'views/download_sheet.dart';
 import 'views/song_options_sheet.dart';
 
+Future<void> _bootstrapBackgroundServices() async {
+  await Future.wait<void>([
+    DownloadService().init(),
+    () async {
+      await initializeBackgroundAudio();
+      await PlayerService().restorePlaybackState();
+      await WidgetService().init();
+    }(),
+  ]);
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await DatabaseService().init();
-  await DownloadService().init();
-  await initializeBackgroundAudio();
-  await PlayerService().restorePlaybackState();
-  await WidgetService().init();
   runApp(const DMusicApp());
+  unawaited(_bootstrapBackgroundServices());
 }
 
 class DMusicApp extends StatelessWidget {
@@ -35,6 +47,16 @@ class DMusicApp extends StatelessWidget {
     return MaterialApp(
       title: 'DMusic',
       debugShowCheckedModeBanner: false,
+      locale: const Locale('zh', 'CN'),
+      supportedLocales: const [
+        Locale('zh', 'CN'),
+        Locale('zh'),
+      ],
+      localizationsDelegates: const [
+        GlobalMaterialLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+      ],
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF0A0D14),
         primaryColor: const Color(0xFF6366F1),
@@ -85,6 +107,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   final GlobalKey<SearchTabState> _searchTabKey = GlobalKey<SearchTabState>();
   final GlobalKey<LibraryTabState> _libraryTabKey = GlobalKey<LibraryTabState>();
   final GlobalKey<DownloadTabState> _downloadTabKey = GlobalKey<DownloadTabState>();
+  final GlobalKey<ConverterTabState> _converterTabKey = GlobalKey<ConverterTabState>();
 
   late final List<Widget> _tabs;
 
@@ -94,9 +117,17 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _tabs = [
       SearchTab(key: _searchTabKey),
-      LibraryTab(key: _libraryTabKey),
+      LibraryTab(
+        key: _libraryTabKey,
+        onOpenConverter: (song) {
+          setState(() => _currentIndex = 3);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _converterTabKey.currentState?.selectSongForConversion(song);
+          });
+        },
+      ),
       DownloadTab(key: _downloadTabKey),
-      const ConverterTab(),
+      ConverterTab(key: _converterTabKey),
     ];
     PlayerService().errorStream.listen((err) {
       if (mounted) {
@@ -123,6 +154,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.detached ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      unawaited(PlayerService().flushListeningStats());
       unawaited(PlayerService().savePlaybackStateNow());
     }
   }
@@ -252,6 +284,7 @@ class SearchTab extends StatefulWidget {
 }
 
 class SearchTabState extends State<SearchTab> {
+  final _renditions = RenditionPreferenceService.instance;
   final _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   List<Song> _rawResults = [];
@@ -276,7 +309,8 @@ class SearchTabState extends State<SearchTab> {
   bool _groupVariants = true; // 同名多版本聚合折叠展示 (建议 5)
   final Set<String> _expandedGroupKeys = {}; // 当前已展开异版的聚合歌曲Key
   final Map<String, String> _selectedVariantKeyByGroup = {}; // 聚合组当前选定展示的主版本Key (方案 A 动态提升)
-  Set<String> _enabledSources = Set<String>.from(DatabaseService.defaultSources); // 首页选源配置 (默认全选)
+  Set<String> _enabledSources = Set<String>.from(DatabaseService.availableSources); // 首页选源配置 (默认全选可用音源)
+  Map<String, String> _restrictedSearchNotices = {};
   late Future<List<Map<String, dynamic>>> _chartsFuture;
   late Future<List<Map<String, dynamic>>> _hotKeywordsFuture;
 
@@ -285,6 +319,7 @@ class SearchTabState extends State<SearchTab> {
     super.initState();
     _chartsFuture = MusicApi.fetchTopCharts();
     _hotKeywordsFuture = MusicApi.fetchHotKeywords();
+    unawaited(_loadPreferredRenditions());
     _enabledSources = Set<String>.from(DatabaseService().enabledSources);
     final preferences = DatabaseService().searchPreferences;
     _filterPlatforms.clear(); _filterPlatforms.addAll(preferences.platforms);
@@ -294,9 +329,59 @@ class SearchTabState extends State<SearchTab> {
     _filterVersions.clear(); _filterVersions.addAll(preferences.versions);
     _filterDownloadStatuses.clear(); _filterDownloadStatuses.addAll(preferences.downloadStatuses);
     _sortOrder = preferences.sortOrder;
-    if (!_enabledSources.contains('汽水音乐') && _enabledSources.length >= 6) {
-      _enabledSources.add('汽水音乐');
+  }
+
+  Future<void> _loadPreferredRenditions() async {
+    try {
+      await _renditions.init();
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Search stays usable when the optional preference file cannot be read.
     }
+  }
+
+  Future<void> _setPreferredRendition(Song song) async {
+    try {
+      await _renditions.setPreferred(song);
+      if (!mounted) return;
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已将《${song.name}》设为首选版本')));
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('首选版本保存失败，请稍后重试')));
+    }
+  }
+
+  Song _preferredSearchResult(Song song, List<Song> results) {
+    final selected = _renditions.choose(song, results, allowOffList: _activeFilterCount == 0);
+    return _enabledSources.isEmpty || _enabledSources.contains(selected.source)
+        ? selected : song;
+  }
+
+  void _playSearchResult(Song song, List<Song> results) {
+    final selected = _preferredSearchResult(song, results);
+    final keys = <String>{};
+    final playlist = results.map((item) => _preferredSearchResult(item, results))
+        .where((item) => keys.add(item.key)).toList();
+    final index = playlist.indexWhere((item) => item.key == selected.key);
+    if (index >= 0) PlayerService().setPlaylist(playlist, startIndex: index);
+  }
+
+  void _playAggregatedResult(
+    Song song,
+    AggregatedSongGroup selectedGroup,
+    List<AggregatedSongGroup> groups,
+  ) {
+    final index = groups.indexOf(selectedGroup);
+    if (index < 0) return;
+    final queue = groups.map((group) => group.primarySong).toList();
+    queue[index] = song;
+    PlayerService().setPlaylist(
+      queue,
+      startIndex: index,
+      searchRenditions: groups.where((group) => group.hasVariants).map(
+        (group) => [group.primarySong, ...group.variants],
+      ),
+    );
   }
 
   @override
@@ -321,7 +406,7 @@ class SearchTabState extends State<SearchTab> {
       for (int j = i + 1; j < songs.length; j++) {
         if (processedIndices.contains(j)) continue;
         final candidate = songs[j];
-        if (candidate.baseName == cleanMain && Song.isArtistMatch(main.artist, candidate.artist)) {
+        if (candidate.baseName == cleanMain && RenditionPreferenceService.groupKey(main) == RenditionPreferenceService.groupKey(candidate)) {
           allGroupMembers.add(candidate);
           processedIndices.add(j);
         }
@@ -329,14 +414,16 @@ class SearchTabState extends State<SearchTab> {
       processedIndices.add(i);
 
       // 稳定标识 groupKey，保证折叠/展开与选中状态不因主卡片切换而失效
-      final stableKey = '$cleanMain::${main.artist.toLowerCase()}';
+      final stableKey = RenditionPreferenceService.groupKey(main);
 
       // 方案 A 动态提升主卡片：
       // 1. 若当前正在播放的歌曲属于该聚合组，动态提升为主卡片 primarySong
       // 2. 否则若用户在界面上主动选定了某个子版本，提升为主卡片
       // 3. 否则默认以搜索结果首个版本为主卡片
       Song activePrimary = allGroupMembers.first;
-      if (currentSong != null) {
+      if (_renditions.preferredFor(main) != null) {
+        activePrimary = _preferredSearchResult(main, allGroupMembers);
+      } else if (currentSong != null) {
         final playingIdx = allGroupMembers.indexWhere((s) =>
             s.key == currentSong.key ||
             (s.id == currentSong.id && s.source == currentSong.source));
@@ -450,48 +537,37 @@ class SearchTabState extends State<SearchTab> {
     DatabaseService().addSearchHistory(keyword);
     final currentSeq = ++_searchSeq;
 
-    // 记录发起本次搜索前用户选中的具体作者（排除'全部'）
-    final previousArtists = _filterArtists.where((a) => a != '全部').toSet();
-
     setState(() {
       _hasSearched = true;
       _isLoading = true;
       _isBatchDownloadMode = false;
+      _restrictedSearchNotices = {};
       _selectedSongKeys.clear();
       _selectedVariantKeyByGroup.clear();
+      _filterArtists.clear();
+      _filterArtists.add('全部');
     });
 
     try {
-      final activeSources = _enabledSources.isEmpty ? Set<String>.from(DatabaseService.defaultSources) : _enabledSources;
-      final songs = await MusicApi.searchAll(keyword, enabledSources: activeSources);
+      final activeSources = _enabledSources.isEmpty ? Set<String>.from(DatabaseService.availableSources) : _enabledSources;
+      final batch = await MusicApi.searchAllDetailed(keyword, enabledSources: activeSources);
+      final songs = batch.songs;
+      final notices = Map<String, String>.from(batch.restrictedSources);
+      for (final entry in DatabaseService.unavailableSources.entries) {
+        if (activeSources.contains(entry.key) &&
+            !songs.any((s) => s.source == entry.key) &&
+            !notices.containsKey(entry.key)) {
+          notices[entry.key] = entry.value;
+        }
+      }
       if (!mounted || currentSeq != _searchSeq) return;
 
-      // 自适应作者固定：若本次搜索结果包含上一次选中的作者则保持选中，若没有则重置为全部
-      if (previousArtists.isNotEmpty) {
-        final newAvailableArtists = <String>{};
-        for (final s in songs) {
-          final parts = s.artist.split(RegExp(r'[,/、&·]'));
-          for (final part in parts) {
-            final ar = part.trim();
-            if (ar.isNotEmpty && ar != '未知歌手') {
-              newAvailableArtists.add(ar);
-            }
-          }
-        }
-        final matched = previousArtists.where((a) => newAvailableArtists.contains(a)).toSet();
-        _filterArtists.clear();
-        if (matched.isNotEmpty) {
-          _filterArtists.addAll(matched);
-        } else {
-          _filterArtists.add('全部');
-        }
-      } else {
-        _filterArtists.clear();
-        _filterArtists.add('全部');
-      }
+      _filterArtists.clear();
+      _filterArtists.add('全部');
 
       setState(() {
         _rawResults = songs;
+        _restrictedSearchNotices = notices;
         _isLoading = false;
       });
     } catch (_) {
@@ -509,6 +585,7 @@ class SearchTabState extends State<SearchTab> {
     setState(() {
       _hasSearched = false;
       _rawResults = [];
+      _restrictedSearchNotices = {};
       _isBatchDownloadMode = false;
       _selectedSongKeys.clear();
       _selectedVariantKeyByGroup.clear();
@@ -676,10 +753,12 @@ class SearchTabState extends State<SearchTab> {
         bottom: false,
         child: Column(
           children: [
-            // 顶部标题
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-              child: Row(
+            // 顶部标题（与 AppBar 高度 kToolbarHeight 及左右边距完全对齐）
+            SizedBox(
+              height: kToolbarHeight,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 16, right: 12),
+                child: Row(
                 children: [
                   Container(
                     width: 34,
@@ -704,9 +783,35 @@ class SearchTabState extends State<SearchTab> {
                   ),
                   const Spacer(),
                   _buildSourceSelectorButton(),
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: '应用设置',
+                    child: InkWell(
+                      onTap: () => AppSettingsSheet.show(context),
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF131A29),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: Colors.white70.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.settings_outlined,
+                          color: Colors.white70,
+                          size: 20,
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
               ),
+              ),
             ),
+            const SizedBox(height: 6),
 
             // 搜索框
             Padding(
@@ -769,7 +874,14 @@ class SearchTabState extends State<SearchTab> {
                   )
                 else
                   SliverToBoxAdapter(
-                    child: _buildDynamicFilterSection(),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_restrictedSearchNotices.isNotEmpty)
+                          _buildRestrictedSourcesNotice(),
+                        _buildDynamicFilterSection(),
+                      ],
+                    ),
                   ),
 
                 // 2. 批量下载工具条（吸顶固定：当筛选栏滑出屏幕后，此栏吸顶在搜索栏下方保持常驻）
@@ -943,7 +1055,7 @@ class SearchTabState extends State<SearchTab> {
                                       children: [
                                         SongListItem(
                                           song: group.primarySong,
-                                          onTap: () => PlayerService().setPlaylist(results, startIndex: results.indexOf(group.primarySong)),
+                                          onTap: () => _playAggregatedResult(group.primarySong, group, groups),
                                         ),
                                         if (group.hasVariants)
                                           Container(
@@ -999,7 +1111,7 @@ class SearchTabState extends State<SearchTab> {
                                               border: Border.all(color: const Color(0x336366F1)),
                                             ),
                                             child: Column(
-                                              children: group.variants.map((vSong) {
+                                              children: [group.primarySong, ...group.variants].map((vSong) {
                                                 final cur = PlayerService().currentSong;
                                                 final isPlayingVSong = cur != null &&
                                                     (cur.key == vSong.key || (cur.id == vSong.id && cur.source == vSong.source));
@@ -1023,19 +1135,7 @@ class SearchTabState extends State<SearchTab> {
                                                             setState(() {
                                                               _selectedVariantKeyByGroup[group.groupKey] = vSong.key;
                                                             });
-                                                            final list = List<Song>.from(results);
-                                                            final vIdx = list.indexOf(vSong);
-                                                            if (vIdx != -1) {
-                                                              PlayerService().setPlaylist(list, startIndex: vIdx);
-                                                            } else {
-                                                              final pIdx = list.indexOf(group.primarySong);
-                                                              if (pIdx != -1) {
-                                                                list[pIdx] = vSong;
-                                                                PlayerService().setPlaylist(list, startIndex: pIdx);
-                                                              } else {
-                                                                PlayerService().playSong(vSong);
-                                                              }
-                                                            }
+                                                            _playAggregatedResult(vSong, group, groups);
                                                           },
                                                           child: Column(
                                                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1100,6 +1200,16 @@ class SearchTabState extends State<SearchTab> {
                                                           ),
                                                         ),
                                                       ),
+                                                      TextButton(
+                                                        style: TextButton.styleFrom(
+                                                          padding: const EdgeInsets.symmetric(horizontal: 5),
+                                                          minimumSize: const Size(0, 32),
+                                                          foregroundColor: const Color(0xFF818CF8),
+                                                          textStyle: const TextStyle(fontSize: 10.5),
+                                                        ),
+                                                        onPressed: _renditions.isPreferred(vSong) ? null : () => _setPreferredRendition(vSong),
+                                                        child: Text(_renditions.isPreferred(vSong) ? '首选' : '设为首选'),
+                                                      ),
                                                       StreamBuilder<List<Song>>(
                                                         stream: DatabaseService().downloadsStream,
                                                         initialData: DatabaseService().downloads,
@@ -1140,19 +1250,7 @@ class SearchTabState extends State<SearchTab> {
                                                             setState(() {
                                                               _selectedVariantKeyByGroup[group.groupKey] = vSong.key;
                                                             });
-                                                            final list = List<Song>.from(results);
-                                                            final vIdx = list.indexOf(vSong);
-                                                            if (vIdx != -1) {
-                                                              PlayerService().setPlaylist(list, startIndex: vIdx);
-                                                            } else {
-                                                              final pIdx = list.indexOf(group.primarySong);
-                                                              if (pIdx != -1) {
-                                                                list[pIdx] = vSong;
-                                                                PlayerService().setPlaylist(list, startIndex: pIdx);
-                                                              } else {
-                                                                PlayerService().playSong(vSong);
-                                                              }
-                                                            }
+                                                            _playAggregatedResult(vSong, group, groups);
                                                           },
                                                         ),
                                                       ),
@@ -1229,8 +1327,8 @@ class SearchTabState extends State<SearchTab> {
                                 );
                               }
                               return SongListItem(
-                                song: song,
-                                onTap: () => PlayerService().setPlaylist(results, startIndex: index),
+                                song: _preferredSearchResult(song, results),
+                                onTap: () => _playSearchResult(song, results),
                               );
                             },
                             childCount: results.length,
@@ -1309,9 +1407,66 @@ class SearchTabState extends State<SearchTab> {
   );
 }
 
+  Widget _buildRestrictedSourcesNotice() {
+    final entries = _restrictedSearchNotices.entries.toList();
+    if (entries.isEmpty) return const SizedBox.shrink();
+    final summary = entries
+        .map((e) => '${e.key}：${e.value}')
+        .join('；');
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, color: Color(0xFFFBBF24), size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              summary,
+              style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 11.5, height: 1.35),
+            ),
+          ),
+          const SizedBox(width: 6),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: () {
+              final next = Set<String>.from(_enabledSources)
+                ..removeWhere((s) => DatabaseService.unavailableSources.containsKey(s));
+              if (next.isEmpty) next.addAll(DatabaseService.availableSources);
+              setState(() {
+                _enabledSources = next;
+                _restrictedSearchNotices = {};
+              });
+              DatabaseService().saveEnabledSources(next.toList());
+            },
+            child: const Text(
+              '关闭受限源',
+              style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11.5, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSourceSelectorButton() {
-    final total = DatabaseService.defaultSources.length;
-    final selectedCount = _enabledSources.length;
+    final available = DatabaseService.availableSources;
+    final total = available.length;
+    final selectedCount = _enabledSources
+        .where((s) => !DatabaseService.unavailableSources.containsKey(s))
+        .length;
     final isAll = selectedCount >= total;
 
     return Material(
@@ -1365,7 +1520,10 @@ class SearchTabState extends State<SearchTab> {
 
   void _showSourceSelectorSheet(BuildContext context) {
     final allSources = DatabaseService.defaultSources;
-    final tempSelected = Set<String>.from(_enabledSources);
+    final availableSources = DatabaseService.availableSources;
+    final tempSelected = Set<String>.from(_enabledSources)
+      ..removeWhere((s) => DatabaseService.unavailableSources.containsKey(s));
+    if (tempSelected.isEmpty) tempSelected.addAll(availableSources);
 
     final sourceDetails = <String, Map<String, dynamic>>{
       '网易云': {
@@ -1408,7 +1566,7 @@ class SearchTabState extends State<SearchTab> {
         'name': '汽水音乐 (抖音)',
         'color': const Color(0xFF00E599),
         'icon': Icons.bubble_chart_rounded,
-        'desc': '抖音热歌 · 流行翻唱 · 节奏BGM · 潮流小众',
+        'desc': '官方签名风控升级 · 搜索接口返回空数据，暂不可用',
       },
     };
 
@@ -1425,7 +1583,7 @@ class SearchTabState extends State<SearchTab> {
       ),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
-          final isAllSelected = tempSelected.length == allSources.length;
+          final isAllSelected = availableSources.every(tempSelected.contains);
 
           return SafeArea(
             child: Padding(
@@ -1472,7 +1630,7 @@ class SearchTabState extends State<SearchTab> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '已选 ${tempSelected.length}/${allSources.length} 个音源',
+                                '已选 ${tempSelected.where((s) => !DatabaseService.unavailableSources.containsKey(s)).length}/${availableSources.length} 个可用音源',
                                 style: const TextStyle(color: Colors.white38, fontSize: 11.5),
                               ),
                             ],
@@ -1489,11 +1647,11 @@ class SearchTabState extends State<SearchTab> {
                             onPressed: () {
                               setSheetState(() {
                                 if (isAllSelected) {
-                                  // 如果已全选，点击反选时保留网易云
+                                  // 如果已全选可用源，点击反选时保留网易云
                                   tempSelected.clear();
                                   tempSelected.add('网易云');
                                 } else {
-                                  tempSelected.addAll(allSources);
+                                  tempSelected.addAll(availableSources);
                                 }
                               });
                             },
@@ -1543,39 +1701,58 @@ class SearchTabState extends State<SearchTab> {
                             'icon': Icons.music_note_rounded,
                             'desc': '在线音乐',
                           };
-                          final isChecked = tempSelected.contains(key);
-                          final color = detail['color'] as Color;
+                          final isUnavailable = DatabaseService.unavailableSources.containsKey(key);
+                          final isChecked = !isUnavailable && tempSelected.contains(key);
+                          final color = isUnavailable
+                              ? const Color(0xFFF59E0B)
+                              : (detail['color'] as Color);
+
+                          void handleSourceTap() {
+                            if (isUnavailable) {
+                              ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('$key因官方签名风控升级暂不可用'),
+                                  duration: const Duration(seconds: 2),
+                                ),
+                              );
+                              return;
+                            }
+                            setSheetState(() {
+                              if (isChecked) {
+                                if (tempSelected.length <= 1) {
+                                  ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('请至少保留一个音乐源进行搜索'),
+                                      duration: Duration(seconds: 2),
+                                    ),
+                                  );
+                                  return;
+                                }
+                                tempSelected.remove(key);
+                              } else {
+                                tempSelected.add(key);
+                              }
+                            });
+                          }
 
                           return Container(
                             margin: const EdgeInsets.only(bottom: 6),
                             decoration: BoxDecoration(
-                              color: isChecked ? color.withValues(alpha: 0.08) : Colors.transparent,
+                              color: isUnavailable
+                                  ? Colors.white.withValues(alpha: 0.02)
+                                  : (isChecked ? color.withValues(alpha: 0.08) : Colors.transparent),
                               borderRadius: BorderRadius.circular(10),
                               border: Border.all(
-                                color: isChecked ? color.withValues(alpha: 0.35) : Colors.white.withValues(alpha: 0.06),
+                                color: isUnavailable
+                                    ? color.withValues(alpha: 0.25)
+                                    : (isChecked ? color.withValues(alpha: 0.35) : Colors.white.withValues(alpha: 0.06)),
                               ),
                             ),
                             child: InkWell(
                               borderRadius: BorderRadius.circular(10),
-                              onTap: () {
-                                setSheetState(() {
-                                  if (isChecked) {
-                                    if (tempSelected.length <= 1) {
-                                      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text('请至少保留一个音乐源进行搜索'),
-                                          duration: Duration(seconds: 2),
-                                        ),
-                                      );
-                                      return;
-                                    }
-                                    tempSelected.remove(key);
-                                  } else {
-                                    tempSelected.add(key);
-                                  }
-                                });
-                              },
+                              onTap: handleSourceTap,
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                                 child: Row(
@@ -1584,7 +1761,7 @@ class SearchTabState extends State<SearchTab> {
                                       width: 34,
                                       height: 34,
                                       decoration: BoxDecoration(
-                                        color: color.withValues(alpha: 0.2),
+                                        color: color.withValues(alpha: isUnavailable ? 0.12 : 0.2),
                                         shape: BoxShape.circle,
                                       ),
                                       child: Icon(detail['icon'] as IconData, color: color, size: 18),
@@ -1596,23 +1773,26 @@ class SearchTabState extends State<SearchTab> {
                                         children: [
                                           Row(
                                             children: [
-                                              Text(
-                                                detail['name'] as String,
-                                                style: TextStyle(
-                                                  color: isChecked ? Colors.white : Colors.white60,
-                                                  fontSize: 13.5,
-                                                  fontWeight: FontWeight.w600,
+                                              Flexible(
+                                                child: Text(
+                                                  detail['name'] as String,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    color: isChecked ? Colors.white : (isUnavailable ? Colors.white54 : Colors.white60),
+                                                    fontSize: 13.5,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
                                                 ),
                                               ),
                                               const SizedBox(width: 6),
                                               Container(
-                                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                                                 decoration: BoxDecoration(
                                                   color: color.withValues(alpha: 0.15),
                                                   borderRadius: BorderRadius.circular(4),
                                                 ),
                                                 child: Text(
-                                                  key,
+                                                  isUnavailable ? '风控受限 · 暂不可用' : key,
                                                   style: TextStyle(
                                                     color: color,
                                                     fontSize: 9,
@@ -1626,7 +1806,7 @@ class SearchTabState extends State<SearchTab> {
                                           Text(
                                             detail['desc'] as String,
                                             style: TextStyle(
-                                              color: isChecked ? Colors.white54 : Colors.white30,
+                                              color: isUnavailable ? const Color(0xFFFBBF24).withValues(alpha: 0.78) : (isChecked ? Colors.white54 : Colors.white30),
                                               fontSize: 11,
                                             ),
                                           ),
@@ -1637,25 +1817,7 @@ class SearchTabState extends State<SearchTab> {
                                       value: isChecked,
                                       activeColor: color,
                                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                                      onChanged: (v) {
-                                        setSheetState(() {
-                                          if (v == true) {
-                                            tempSelected.add(key);
-                                          } else {
-                                            if (tempSelected.length <= 1) {
-                                              ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                                              ScaffoldMessenger.of(context).showSnackBar(
-                                                const SnackBar(
-                                                  content: Text('请至少保留一个音乐源进行搜索'),
-                                                  duration: Duration(seconds: 2),
-                                                ),
-                                              );
-                                              return;
-                                            }
-                                            tempSelected.remove(key);
-                                          }
-                                        });
-                                      },
+                                      onChanged: isUnavailable ? null : (_) => handleSourceTap(),
                                     ),
                                   ],
                                 ),
@@ -1674,10 +1836,38 @@ class SearchTabState extends State<SearchTab> {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     ),
                     onPressed: () {
-                      final chosen = tempSelected.isEmpty ? Set<String>.from(allSources) : tempSelected;
+                      final chosen = tempSelected
+                          .where((s) => !DatabaseService.unavailableSources.containsKey(s))
+                          .toSet();
+                      if (chosen.isEmpty) chosen.addAll(availableSources);
+                      final sourcesChanged =
+                          _enabledSources.length != chosen.length ||
+                          !_enabledSources.containsAll(chosen);
+                      var filterPlatformsChanged = false;
                       setState(() {
                         _enabledSources = Set<String>.from(chosen);
+                        _restrictedSearchNotices = {};
+                        if (sourcesChanged) {
+                          if (!_filterPlatforms.contains('全部') ||
+                              _filterPlatforms.length != 1) {
+                            _filterPlatforms
+                              ..clear()
+                              ..add('全部');
+                            filterPlatformsChanged = true;
+                          }
+                        } else if (!_filterPlatforms.contains('全部')) {
+                          final beforeCount = _filterPlatforms.length;
+                          _filterPlatforms.removeWhere((p) => !chosen.contains(p));
+                          if (_filterPlatforms.isEmpty) {
+                            _filterPlatforms.add('全部');
+                          }
+                          filterPlatformsChanged =
+                              _filterPlatforms.length != beforeCount;
+                        }
                       });
+                      if (filterPlatformsChanged) {
+                        _saveSearchPreferences();
+                      }
                       DatabaseService().saveEnabledSources(chosen.toList());
                       Navigator.pop(ctx);
 
@@ -1687,14 +1877,14 @@ class SearchTabState extends State<SearchTab> {
                         ScaffoldMessenger.of(context).hideCurrentSnackBar();
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text('音源配置已保存，已启用 ${chosen.length} 个搜索平台'),
+                            content: Text('音源配置已保存，已启用 ${chosen.length} 个可用搜索平台'),
                             duration: const Duration(seconds: 2),
                           ),
                         );
                       }
                     },
                     child: Text(
-                      '确定保存 (已启用 ${tempSelected.length} 个音源)',
+                      '确定保存 (已启用 ${tempSelected.where((s) => !DatabaseService.unavailableSources.containsKey(s)).length} 个可用音源)',
                       style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
                     ),
                   ),
@@ -3062,7 +3252,9 @@ class BottomMiniPlayer extends StatefulWidget {
 }
 
 class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerProviderStateMixin {
-  bool _isCollapsed = false;
+  // 0 = 展开, 1 = 向右贴边折叠, -1 = 向左贴边折叠
+  int _collapsedSide = 0;
+  bool get _isCollapsed => _collapsedSide != 0;
   late final AnimationController _spinController;
   StreamSubscription<PlayerState>? _playerStateSub;
 
@@ -3111,7 +3303,11 @@ class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerPr
             const collapsedWidth = 62.0;
             const collapsedHeight = 52.0;
 
-            final leftPosition = _isCollapsed ? (screenWidth - collapsedWidth) : 10.0;
+            final leftPosition = _collapsedSide == 1
+                ? (screenWidth - collapsedWidth)
+                : _collapsedSide == -1
+                    ? 0.0
+                    : 10.0;
             final curWidth = _isCollapsed ? collapsedWidth : cardWidth;
             final curHeight = _isCollapsed ? collapsedHeight : 60.0;
             final topPosition = _isCollapsed ? 8.0 : 4.0;
@@ -3133,23 +3329,31 @@ class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerPr
                       behavior: HitTestBehavior.opaque,
                       onHorizontalDragUpdate: (details) {
                         final dx = details.primaryDelta ?? 0;
-                        if (_isCollapsed && dx < -5) {
-                          setState(() => _isCollapsed = false);
+                        if (_collapsedSide == 1 && dx < -5) {
+                          setState(() => _collapsedSide = 0);
+                        } else if (_collapsedSide == -1 && dx > 5) {
+                          setState(() => _collapsedSide = 0);
                         } else if (!_isCollapsed && dx > 15) {
-                          setState(() => _isCollapsed = true);
+                          setState(() => _collapsedSide = 1);
+                        } else if (!_isCollapsed && dx < -15) {
+                          setState(() => _collapsedSide = -1);
                         }
                       },
                       onHorizontalDragEnd: (details) {
                         final vx = details.primaryVelocity ?? 0;
-                        if (_isCollapsed && vx < -80) {
-                          setState(() => _isCollapsed = false);
+                        if (_collapsedSide == 1 && vx < -80) {
+                          setState(() => _collapsedSide = 0);
+                        } else if (_collapsedSide == -1 && vx > 80) {
+                          setState(() => _collapsedSide = 0);
                         } else if (!_isCollapsed && vx > 120) {
-                          setState(() => _isCollapsed = true);
+                          setState(() => _collapsedSide = 1);
+                        } else if (!_isCollapsed && vx < -120) {
+                          setState(() => _collapsedSide = -1);
                         }
                       },
                       onTap: () {
                         if (_isCollapsed) {
-                          setState(() => _isCollapsed = false);
+                          setState(() => _collapsedSide = 0);
                         } else {
                           showModalBottomSheet(
                             context: context,
@@ -3162,7 +3366,11 @@ class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerPr
                       child: AnimatedSwitcher(
                         duration: const Duration(milliseconds: 220),
                         child: _isCollapsed
-                            ? _buildCollapsedVinylDock(song, playerService)
+                            ? _buildCollapsedVinylDock(
+                                song,
+                                playerService,
+                                isLeft: _collapsedSide == -1,
+                              )
                             : _buildExpandedPlayerBar(song, playerService, cardWidth),
                       ),
                     ),
@@ -3176,13 +3384,72 @@ class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerPr
     );
   }
 
-  /// 折叠时展示的【贴边微光半圆黑胶唱片挂件】
-  Widget _buildCollapsedVinylDock(Song song, PlayerService playerService) {
+  /// 折叠时展示的【贴边微光半圆黑胶唱片挂件】（左右双向对称）
+  Widget _buildCollapsedVinylDock(
+    Song song,
+    PlayerService playerService, {
+    required bool isLeft,
+  }) {
+    final vinylDisc = Container(
+      width: 38,
+      height: 38,
+      margin: isLeft
+          ? const EdgeInsets.only(left: 3)
+          : const EdgeInsets.only(right: 3),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: const RadialGradient(
+          colors: [
+            Color(0xFF334155),
+            Color(0xFF0F172A),
+            Color(0xFF020617),
+          ],
+          stops: [0.2, 0.7, 1.0],
+        ),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.2),
+          width: 1.2,
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Colors.black54,
+            blurRadius: 4,
+          ),
+        ],
+      ),
+      child: RotationTransition(
+        turns: _spinController,
+        child: Padding(
+          padding: const EdgeInsets.all(5.0),
+          child: ClipOval(
+            child: SongCoverImage(
+              song: song,
+              fit: BoxFit.cover,
+              placeholder: _buildVinylCenterPlaceholder(),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final chevron = Padding(
+      padding: isLeft
+          ? const EdgeInsets.only(right: 4)
+          : const EdgeInsets.only(left: 4),
+      child: Icon(
+        isLeft ? Icons.chevron_right_rounded : Icons.chevron_left_rounded,
+        color: const Color(0xFF818CF8),
+        size: 16,
+      ),
+    );
+
     return Container(
-      key: const ValueKey('collapsed_vinyl_dock'),
+      key: ValueKey(isLeft ? 'collapsed_vinyl_dock_left' : 'collapsed_vinyl_dock_right'),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A).withValues(alpha: 0.95),
-        borderRadius: const BorderRadius.horizontal(left: Radius.circular(26)),
+        borderRadius: isLeft
+            ? const BorderRadius.horizontal(right: Radius.circular(26))
+            : const BorderRadius.horizontal(left: Radius.circular(26)),
         border: Border.all(
           color: const Color(0xFF818CF8).withValues(alpha: 0.65),
           width: 1.5,
@@ -3191,66 +3458,16 @@ class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerPr
           BoxShadow(
             color: const Color(0xFF6366F1).withValues(alpha: 0.35),
             blurRadius: 10,
-            offset: const Offset(-2, 1),
+            offset: Offset(isLeft ? 2 : -2, 1),
           ),
         ],
       ),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.end,
-        children: [
-          // 左侧极简向左展开微光指示箭头
-          const Padding(
-            padding: EdgeInsets.only(left: 4),
-            child: Icon(
-              Icons.chevron_left_rounded,
-              color: Color(0xFF818CF8),
-              size: 16,
-            ),
-          ),
-          const SizedBox(width: 2),
-          // 核心黑胶唱片（带同心圆暗纹与自转动画）
-          Container(
-            width: 38,
-            height: 38,
-            margin: const EdgeInsets.only(right: 3),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: const RadialGradient(
-                colors: [
-                  Color(0xFF334155),
-                  Color(0xFF0F172A),
-                  Color(0xFF020617),
-                ],
-                stops: [0.2, 0.7, 1.0],
-              ),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.2),
-                width: 1.2,
-              ),
-              boxShadow: const [
-                BoxShadow(
-                  color: Colors.black54,
-                  blurRadius: 4,
-                ),
-              ],
-            ),
-            child: RotationTransition(
-              turns: _spinController,
-              child: Padding(
-                padding: const EdgeInsets.all(5.0),
-                child: ClipOval(
-                  child: song.coverUrl.isNotEmpty
-                      ? Image.network(
-                          song.coverUrl,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => _buildVinylCenterPlaceholder(),
-                        )
-                      : _buildVinylCenterPlaceholder(),
-                ),
-              ),
-            ),
-          ),
-        ],
+        mainAxisAlignment:
+            isLeft ? MainAxisAlignment.start : MainAxisAlignment.end,
+        children: isLeft
+            ? [vinylDisc, const SizedBox(width: 2), chevron]
+            : [chevron, const SizedBox(width: 2), vinylDisc],
       ),
     );
   }
@@ -3297,14 +3514,13 @@ class _BottomMiniPlayerState extends State<BottomMiniPlayer> with SingleTickerPr
                     width: 38,
                     height: 38,
                     color: const Color(0xFF1E293B),
-                    child: song.coverUrl.isNotEmpty
-                        ? Image.network(
-                            song.coverUrl,
-                            fit: BoxFit.cover,
-                            errorBuilder: (context, error, stack) =>
-                                const Icon(Icons.music_note, color: Colors.white54),
-                          )
-                        : const Icon(Icons.music_note, color: Colors.white54),
+                    child: SongCoverImage(
+                      song: song,
+                      width: 38,
+                      height: 38,
+                      fit: BoxFit.cover,
+                      placeholder: const Icon(Icons.music_note, color: Colors.white54),
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -3445,6 +3661,7 @@ class DownloadTab extends StatefulWidget {
 }
 
 class DownloadTabState extends State<DownloadTab> {
+  final Set<String> _qualityProbes = {};
   final Set<String> _filterStatuses = {'全部'};
   bool _isSelecting = false;
   final Set<String> _selectedTaskKeys = {};
@@ -3482,27 +3699,18 @@ class DownloadTabState extends State<DownloadTab> {
     });
   }
 
-  bool _isTaskFailed(DownloadTask t) {
-    final s = t.status;
-    return _isLocalFileIssue(t) || s.contains('失败') || s.contains('失效') || s.contains('限制') || s.contains('版权') || s.contains('试听包');
-  }
+  bool _isTaskFailed(DownloadTask t) => t.isFailed;
 
-  bool _isLocalFileIssue(DownloadTask t) {
-    final s = t.status;
-    return s.contains('本地校验') || s.contains('本地文件') || s.contains('已有文件');
-  }
+  bool _isLocalFileIssue(DownloadTask t) => t.isLocalIssue;
 
-  bool _isTaskInterrupted(DownloadTask t) {
-    final s = t.status;
-    return s.contains('未完成') || s.contains('暂停') || s.contains('中断');
-  }
+  bool _isTaskInterrupted(DownloadTask t) => t.isInterrupted;
 
   List<DownloadTask> _getFilteredTasks(List<DownloadTask> tasks) {
     if (_filterStatuses.contains('全部')) return tasks;
     return tasks.where((t) {
-      final isDl = t.status.contains('下载中') || t.status.contains('准备') || t.status.contains('重试') || t.status.contains('解析') || _isTaskInterrupted(t);
+      final isDl = t.isActive || t.isInterrupted;
       final isDone = t.status == '已完成';
-      final isFail = _isTaskFailed(t);
+      final isFail = t.isFailed;
       if (_filterStatuses.contains('下载中') && isDl) return true;
       if (_filterStatuses.contains('已完成') && isDone) return true;
       if (_filterStatuses.contains('失败/受限') && isFail) return true;
@@ -3557,7 +3765,88 @@ class DownloadTabState extends State<DownloadTab> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (ctx) => _AlternativeSourcesSheet(task: task),
+      builder: (ctx) => AlternativeSourcesSheet(task: task),
+    );
+  }
+
+  Future<void> _chooseLowerQuality(DownloadTask task) async {
+    if (!_qualityProbes.add(task.song.key)) return;
+    setState(() {});
+    try {
+      final result = await DownloadService().findLowerQuality(task);
+      if (!mounted) return;
+      if (result == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('暂未检测到可用的完整低档音源，可尝试全网换源')));
+        return;
+      }
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('确认使用较低音质'),
+          content: Text('《${task.song.name}》\n已检测到完整音源：${result.info.qualityLabel}\n来源：${result.song.audioUrlSource ?? result.song.source}\n将按 ${result.quality} 档位重新下载。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: Text('使用 ${result.quality} 下载')),
+          ],
+        ),
+      );
+      if (confirmed == true && mounted) {
+        unawaited(DownloadService().startDownload(result.song, targetQuality: result.quality, preferLossless: false));
+      }
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('音质检测失败，请稍后重试')));
+    } finally {
+      _qualityProbes.remove(task.song.key);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Widget _failureActions(DownloadTask task) {
+    final kind = task.failureKind;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 0,
+      children: [
+        if (task.canResumeSafely)
+          TextButton(
+            onPressed: () {
+              DownloadService().resumeTask(task);
+              ScaffoldMessenger.of(context).hideCurrentSnackBar();
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text('已重新加入下载：《${task.song.name}》'),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            },
+            child: const Text('重试下载'),
+          ),
+        // A failed URL lookup can also follow a transient loss of connectivity.
+        // Keep a single-task retry at the original tier alongside alternatives.
+        if (kind == DownloadFailureKind.quality || kind == DownloadFailureKind.other)
+          TextButton(
+            onPressed: () {
+              DownloadService().resumeTask(task);
+              ScaffoldMessenger.of(context).hideCurrentSnackBar();
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text('已按原音质重新下载：《${task.song.name}》'),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            },
+            child: const Text('按原音质重试'),
+          ),
+        if (kind == DownloadFailureKind.quality && task.targetQuality != '128k')
+          TextButton(
+            onPressed: _qualityProbes.contains(task.song.key) ? null : () => _chooseLowerQuality(task),
+            child: Text(_qualityProbes.contains(task.song.key) ? '检测中…' : '查看可用音质'),
+          ),
+        TextButton(
+          onPressed: () => _isLocalFileIssue(task) ? _showLocalFileIssue(task) : _showAlternativeSourcesModal(task),
+          child: Text(_isLocalFileIssue(task) ? '检查本地文件' : kind == DownloadFailureKind.preview ? '找完整版' : '全网换源'),
+        ),
+      ],
     );
   }
 
@@ -3630,7 +3919,7 @@ class DownloadTabState extends State<DownloadTab> {
             : LayoutBuilder(
                 builder: (context, constraints) => Row(
                   children: [
-                    if (constraints.maxWidth >= 100) ...[
+                    if (constraints.maxWidth >= 150) ...[
                       Container(
                         padding: const EdgeInsets.all(6),
                         decoration: BoxDecoration(
@@ -3639,12 +3928,12 @@ class DownloadTabState extends State<DownloadTab> {
                         ),
                         child: const Icon(Icons.download_rounded, color: Color(0xFF818CF8), size: 20),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                     ],
                     const Flexible(
                       child: Text(
                         '下载任务队列',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: Colors.white),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -3693,42 +3982,52 @@ class DownloadTabState extends State<DownloadTab> {
                   builder: (context, snap) {
                     final all = snap.data ?? [];
                     final hasCompleted = all.any((t) => t.status == '已完成');
-                    final hasFailed = all.any(_isTaskFailed);
-                    final hasInterrupted = all.any(_isTaskInterrupted);
+                    final hasFailed = all.any((t) => t.isFailed);
+                    final retryableCount = all.where((task) => task.canResumeSafely).length;
 
                     return Padding(
                       padding: const EdgeInsets.only(right: 12),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          // 全部恢复按钮 (带清晰边框与胶囊背景，紧挨着清理按钮)
-                          if (hasInterrupted || hasFailed) ...[
+                          // 一键重试/恢复所有可安全重试的网络失败与中断任务（自动跳过版权/试听受限）
+                          if (retryableCount > 0) ...[
                             InkWell(
                               borderRadius: BorderRadius.circular(8),
                               onTap: () {
-                                downloadService.resumeAll();
+                                downloadService.resumeNetworkFailures();
+                                ScaffoldMessenger.of(context).hideCurrentSnackBar();
                                 ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('已开始批量恢复下载任务')),
+                                  SnackBar(
+                                    content: Text('已重试 $retryableCount 个网络失败/中断任务（受限歌曲需换源）'),
+                                  ),
                                 );
                               },
                               child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
                                 decoration: BoxDecoration(
-                                  color: const Color(0x1F818CF8),
+                                  color: const Color(0x1FF59E0B),
                                   borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: const Color(0x55818CF8)),
+                                  border: Border.all(color: const Color(0x55F59E0B)),
                                 ),
-                                child: const Row(
+                                child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Icon(Icons.play_arrow_rounded, size: 14, color: Color(0xFF818CF8)),
-                                    SizedBox(width: 3),
-                                    Text('全部恢复', style: TextStyle(color: Color(0xFF818CF8), fontSize: 12, fontWeight: FontWeight.w600)),
+                                    const Icon(Icons.refresh_rounded, size: 13, color: Color(0xFFFBBF24)),
+                                    const SizedBox(width: 2),
+                                    Text(
+                                      '重试恢复($retryableCount)',
+                                      style: const TextStyle(
+                                        color: Color(0xFFFBBF24),
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
                                   ],
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 8),
+                            const SizedBox(width: 6),
                           ],
                           // 最右侧清理按钮 (带边框与下拉菜单，可选择清理受限项或清理已完成)
                           Theme(
@@ -3856,7 +4155,7 @@ class DownloadTabState extends State<DownloadTab> {
                       if (st == '全部') {
                         count = tasks.length;
                       } else if (st == '下载中') {
-                        count = tasks.where((t) => t.status.contains('下载中') || t.status.contains('准备') || t.status.contains('重试') || t.status.contains('解析') || _isTaskInterrupted(t)).length;
+                        count = tasks.where((t) => t.isActive || t.isInterrupted).length;
                       } else if (st == '已完成') {
                         count = tasks.where((t) => t.status == '已完成').length;
                       } else if (st == '失败/受限') {
@@ -3945,7 +4244,7 @@ class DownloadTabState extends State<DownloadTab> {
                                           duration: const Duration(seconds: 2),
                                         ),
                                       );
-                                    } else if (task.status == '下载中' || task.status.contains('解析') || task.status.contains('重试')) {
+                                    } else if (task.isActive) {
                                       // 活跃下载中，点击暂停
                                       downloadService.pauseTask(task);
                                       ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -4002,7 +4301,7 @@ class DownloadTabState extends State<DownloadTab> {
                                           if (!isCompleted && !isFailed) ...[
                                             GestureDetector(
                                               onTap: () {
-                                                if (task.status == '下载中' || task.status.contains('解析') || task.status.contains('重试')) {
+                                                if (task.isActive) {
                                                   downloadService.pauseTask(task);
                                                   ScaffoldMessenger.of(context).hideCurrentSnackBar();
                                                   ScaffoldMessenger.of(context).showSnackBar(
@@ -4025,7 +4324,7 @@ class DownloadTabState extends State<DownloadTab> {
                                               child: Padding(
                                                 padding: const EdgeInsets.only(right: 6),
                                                 child: Icon(
-                                                  (task.status == '下载中' || task.status.contains('解析') || task.status.contains('重试'))
+                                                  task.isActive
                                                       ? Icons.pause_circle_outline_rounded
                                                       : Icons.play_circle_outline_rounded,
                                                   color: const Color(0xFF06B6D4),
@@ -4120,7 +4419,7 @@ class DownloadTabState extends State<DownloadTab> {
                                               SizedBox(width: 6),
                                               Expanded(
                                                 child: Text(
-                                                  '上次退出中断，点击卡片立即继续下载',
+                                                  '上次退出中断，点击卡片重新下载',
                                                   style: TextStyle(color: Color(0xFFFDE68A), fontSize: 11, fontWeight: FontWeight.w500),
                                                 ),
                                               ),
@@ -4153,12 +4452,7 @@ class DownloadTabState extends State<DownloadTab> {
                                                     ),
                                                     if (!_isSelecting) ...[
                                                       const SizedBox(height: 4),
-                                                      Text(
-                                                        isLocalIssue
-                                                            ? '点击查看详情，可选择重试下载或全网换源'
-                                                            : '可用顶部恢复重试，或点击全网换源',
-                                                        style: const TextStyle(color: Color(0xFFC7D2FE), fontSize: 11, height: 1.4),
-                                                      ),
+                                                      _failureActions(task),
                                                     ],
                                                   ],
                                                 ),
@@ -4187,15 +4481,20 @@ class DownloadTabState extends State<DownloadTab> {
 }
 
 /* ================= 全网多源智能换源推荐弹窗 ================= */
-class _AlternativeSourcesSheet extends StatefulWidget {
+class AlternativeSourcesSheet extends StatefulWidget {
   final DownloadTask task;
-  const _AlternativeSourcesSheet({required this.task});
+  final Future<List<Song>> Function(Song)? searchLoader;
+  const AlternativeSourcesSheet({
+    super.key,
+    required this.task,
+    this.searchLoader,
+  });
 
   @override
-  State<_AlternativeSourcesSheet> createState() => _AlternativeSourcesSheetState();
+  State<AlternativeSourcesSheet> createState() => _AlternativeSourcesSheetState();
 }
 
-class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
+class _AlternativeSourcesSheetState extends State<AlternativeSourcesSheet> {
   bool _isLoading = true;
   List<Song> _candidates = [];
 
@@ -4208,7 +4507,8 @@ class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
   Future<void> _loadAlternatives() async {
     setState(() => _isLoading = true);
     try {
-      final results = await MusicApi.searchAlternatives(widget.task.song);
+      final loader = widget.searchLoader ?? MusicApi.searchAlternatives;
+      final results = await loader(widget.task.song);
       if (mounted) {
         setState(() {
           _candidates = results;
@@ -4309,6 +4609,34 @@ class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
             const SizedBox(height: 12),
             const Divider(color: Colors.white12, height: 1),
             const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xFF10B981).withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: const Color(0xFF10B981).withValues(alpha: 0.28),
+                ),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.verified_rounded, color: Color(0xFF34D399), size: 15),
+                  SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      '已精准过滤：仅保留同名且同歌手的可用源',
+                      style: TextStyle(
+                        color: Color(0xFFA7F3D0),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
 
             // 候选列表
             if (_isLoading)
@@ -4359,39 +4687,33 @@ class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
                   itemBuilder: (context, idx) {
                     final cand = _candidates[idx];
                     final srcColor = _getSourceColor(cand.source);
+                    final isBestMatch = idx == 0 &&
+                        Song.cleanTitle(cand.name).toLowerCase() ==
+                            Song.cleanTitle(curSong.name).toLowerCase() &&
+                        Song.isArtistMatch(cand.artist, curSong.artist);
 
                     return Container(
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.04),
+                        color: isBestMatch
+                            ? const Color(0xFF10B981).withValues(alpha: 0.07)
+                            : Colors.white.withValues(alpha: 0.04),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+                        border: Border.all(
+                          color: isBestMatch
+                              ? const Color(0xFF10B981).withValues(alpha: 0.35)
+                              : Colors.white.withValues(alpha: 0.06),
+                        ),
                       ),
                       child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
-                          // 平台徽标
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: srcColor.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: srcColor.withValues(alpha: 0.4)),
-                            ),
-                            child: Text(
-                              cand.source,
-                              style: TextStyle(
-                                color: srcColor,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          // 歌曲信息
+                          // 歌曲信息（左侧自适应宽度，徽标/歌手/时长分行排布避免与右侧按钮重叠）
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
                                   cand.name,
@@ -4399,12 +4721,49 @@ class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
-                                const SizedBox(height: 2),
-                                Row(
+                                const SizedBox(height: 4),
+                                Wrap(
+                                  spacing: 5,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
+                                    if (isBestMatch)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF10B981).withValues(alpha: 0.2),
+                                          borderRadius: BorderRadius.circular(4),
+                                          border: Border.all(
+                                            color: const Color(0xFF10B981).withValues(alpha: 0.5),
+                                          ),
+                                        ),
+                                        child: const Text(
+                                          '最佳匹配',
+                                          style: TextStyle(
+                                            color: Color(0xFF34D399),
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
                                     Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                      margin: const EdgeInsets.only(right: 6),
+                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                      decoration: BoxDecoration(
+                                        color: srcColor.withValues(alpha: 0.15),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(color: srcColor.withValues(alpha: 0.4)),
+                                      ),
+                                      child: Text(
+                                        cand.source,
+                                        style: TextStyle(
+                                          color: srcColor,
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1.5),
                                       decoration: BoxDecoration(
                                         color: cand.isLossless ? const Color(0x22F59E0B) : const Color(0x2206B6D4),
                                         borderRadius: BorderRadius.circular(4),
@@ -4418,20 +4777,32 @@ class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
                                         ),
                                       ),
                                     ),
-                                    Text(
-                                      '${cand.artist} · ${cand.durationString}',
-                                      style: const TextStyle(color: Colors.white38, fontSize: 11),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
+                                    if (cand.durationString.isNotEmpty)
+                                      Text(
+                                        cand.durationString,
+                                        style: const TextStyle(color: Colors.white54, fontSize: 10.5),
+                                        maxLines: 1,
+                                        softWrap: false,
+                                      ),
                                   ],
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  cand.artist,
+                                  style: const TextStyle(color: Colors.white38, fontSize: 11),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ],
                             ),
                           ),
+                          const SizedBox(width: 8),
                           // 试听按钮
                           IconButton(
-                            icon: const Icon(Icons.play_circle_outline_rounded, color: Colors.white70, size: 24),
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.play_circle_outline_rounded, color: Colors.white70, size: 22),
                             tooltip: '在线试听鉴赏',
                             onPressed: () {
                               PlayerService().playSong(cand);
@@ -4440,6 +4811,7 @@ class _AlternativeSourcesSheetState extends State<_AlternativeSourcesSheet> {
                               );
                             },
                           ),
+                          const SizedBox(width: 4),
                           // 换此源下载按钮
                           ElevatedButton(
                             style: ElevatedButton.styleFrom(

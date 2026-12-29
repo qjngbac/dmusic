@@ -520,4 +520,186 @@ void main() {
     expect(result, isNull);
     expect(insecureRequests, 0);
   });
+
+  test(
+    'QQ search uses musicu DoSearchForQQMusicMobile and parses FLAC metadata',
+    () async {
+      final songs = await http.runWithClient(
+        () => MusicApi.searchQQ('发如雪'),
+        () => MockClient((request) async {
+          expect(request.url.host, 'u.y.qq.com');
+          expect(request.method, 'POST');
+          return http.Response(
+            jsonEncode({
+              'code': 0,
+              'req': {
+                'code': 0,
+                'data': {
+                  'body': {
+                    'item_song': [
+                      {
+                        'mid': '0027oMO61wWi55',
+                        'name': '发如雪',
+                        'singer': [
+                          {'name': '周杰伦'},
+                        ],
+                        'album': {
+                          'mid': '0024bjiL2aocxT',
+                          'name': '十一月的萧邦',
+                        },
+                        'interval': 299,
+                        'file': {
+                          'size_flac': 36226753,
+                          'size_320mp3': 11972641,
+                          'size_128mp3': 4789176,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      expect(songs, hasLength(1));
+      expect(songs.single.id, '0027oMO61wWi55');
+      expect(songs.single.name, '发如雪');
+      expect(songs.single.artist, '周杰伦');
+      expect(songs.single.album, '十一月的萧邦');
+      expect(songs.single.quality, 'FLAC 无损');
+      expect(songs.single.isLossless, isTrue);
+      expect(songs.single.fileSizeBytes, 36226753);
+      expect(songs.single.durationSeconds, 299);
+    },
+  );
+
+  test(
+    'QQ search falls back to vkeys search when musicu returns empty',
+    () async {
+      final songs = await http.runWithClient(
+        () => MusicApi.searchQQ('发如雪'),
+        () => MockClient((request) async {
+          if (request.url.host == 'u.y.qq.com') {
+            return http.Response(jsonEncode({'code': 0, 'req': {'data': {'body': {'item_song': []}}}}), 200);
+          }
+          if (request.url.host == 'api.vkeys.cn' &&
+              request.url.path == '/v2/music/tencent/search/song') {
+            return http.Response(
+              jsonEncode({
+                'code': 200,
+                'data': [
+                  {
+                    'mid': '0027oMO61wWi55',
+                    'song': '发如雪',
+                    'singer': '周杰伦',
+                    'album': '十一月的萧邦',
+                    'cover': 'https://img.test/cover.jpg',
+                    'interval': '4分59秒',
+                    'quality': '臻品母带2.0',
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      expect(songs, hasLength(1));
+      expect(songs.single.durationSeconds, 299);
+      expect(songs.single.quality, 'FLAC 无损');
+    },
+  );
+
+  test(
+    'QQ audio resolution prefers vkeys V3 song/link API with explicit quality',
+    () async {
+      final song = Song(
+        id: '0027oMO61wWi55',
+        name: '发如雪',
+        artist: '周杰伦',
+        album: '十一月的萧邦',
+        source: 'QQ音乐',
+        durationSeconds: 180,
+      );
+      String? requestedQualityParam;
+      final url = await http.runWithClient(
+        () => MusicApi.resolveAudioUrl(song, targetQuality: 'flac'),
+        () => MockClient((request) async {
+          if (request.url.host == 'api.vkeys.cn' &&
+              request.url.path == '/music/tencent/song/link') {
+            requestedQualityParam = request.url.queryParameters['quality'];
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'data': {'url': 'https://audio.test/q3.flac'},
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'audio.test') {
+            return http.Response.bytes(
+              flacFixture(),
+              200,
+              headers: {'content-type': 'audio/flac'},
+            );
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      expect(requestedQualityParam, '10');
+      expect(url, 'https://audio.test/q3.flac');
+      expect(song.quality, 'FLAC 无损');
+    },
+  );
+
+  test('QQ hot keywords use mobile GetHotkeyForQQMusicMobile endpoint', () async {
+    final hotkeys = await http.runWithClient(
+      () => MusicApi.fetchHotKeywords(),
+      () => MockClient((request) async {
+        expect(request.url.host, 'u.y.qq.com');
+        return http.Response(
+          jsonEncode({
+            'code': 0,
+            'req': {
+              'code': 0,
+              'data': {
+                'vec_hotkey': [
+                  {'query': '测试热歌 1'},
+                  {'query': '测试热歌 2'},
+                ],
+              },
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }),
+    );
+    expect(hotkeys.map((e) => e['name']).toList(), ['测试热歌 1', '测试热歌 2']);
+  });
+
+  test(
+    'Soda empty 200 response reports risk-controlled restriction in searchAllDetailed',
+    () async {
+      final batch = await http.runWithClient(
+        () => MusicApi.searchAllDetailed(
+          '周杰伦',
+          enabledSources: const {'汽水音乐'},
+        ),
+        () => MockClient((request) async {
+          if (request.url.host == 'api.qishui.com') {
+            return http.Response('', 200);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      expect(batch.songs, isEmpty);
+      expect(batch.restrictedSources.containsKey('汽水音乐'), isTrue);
+    },
+  );
 }

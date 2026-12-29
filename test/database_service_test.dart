@@ -538,4 +538,164 @@ void main() {
       expect(result['backup'], validBackup);
     },
   );
+
+  test(
+    'verifiedFileFingerprints caches valid downloads and still rejects modified corrupt files',
+    () async {
+      final result = await _inFreshDatabase(
+        (database, directory) async {
+          final file = await _wav(directory, 'cached.wav', seconds: 2);
+          await database.addDownload(
+            _song('cached1', 'QQ音乐', duration: 2),
+            file,
+          );
+          final saved = jsonDecode(
+            await File('${directory.path}/dmusic_library.json').readAsString(),
+          ) as Map<String, dynamic>;
+          final fingerprints = saved['verifiedFileFingerprints'] as Map?;
+          return {
+            'hasFingerprint': fingerprints?.containsKey(file.path) == true,
+            'filePath': file.path,
+            'dbJson': await File('${directory.path}/dmusic_library.json').readAsString(),
+          };
+        },
+      );
+      expect(result['hasFingerprint'], isTrue);
+
+      // Overwrite the same path with HTML bytes; size changes so fingerprint misses and excludes it.
+      final tampered = await _inFreshDatabase(
+        (database, directory) async {
+          return {'count': database.downloads.length};
+        },
+        initialize: (directory) async {
+          final file = await _wav(directory, 'tampered.wav', seconds: 2);
+          final stat = await file.stat();
+          await File('${directory.path}/dmusic_library.json').writeAsString(
+            jsonEncode({
+              'downloads': [
+                _song('t1', 'QQ音乐', duration: 2)
+                    .copyWith(
+                      localFilePath: file.path,
+                      quality: 'WAV 无损',
+                      isLossless: true,
+                      fileSizeBytes: stat.size,
+                    )
+                    .toJson(),
+              ],
+              'favorites': [],
+              'history': [],
+              'searchHistory': [],
+              'playlists': [],
+              'enabledSources': ['QQ音乐'],
+              'verifiedFileFingerprints': {
+                file.path: '${stat.size}:${stat.modified.millisecondsSinceEpoch}',
+              },
+            }),
+          );
+          await file.writeAsString('<html>corrupted</html>');
+        },
+      );
+      expect(tampered['count'], 0);
+    },
+  );
+
+  test(
+    'unverifiedFileFingerprints prevent startup count flicker while retaining records',
+    () async {
+      final result = await _inFreshDatabase(
+        (database, directory) async {
+          await database.addDownload(
+            _song('g2', 'QQ音乐', duration: 2),
+            await _wav(directory, 'good2.wav', seconds: 2),
+          );
+          final saved = jsonDecode(
+            await File('${directory.path}/dmusic_library.json').readAsString(),
+          ) as Map<String, dynamic>;
+          final unverifiedMap =
+              saved['unverifiedFileFingerprints'] as Map? ?? {};
+          return {
+            'downloadsCount': database.downloads.length,
+            'savedDownloads': (saved['downloads'] as List).length,
+            'unverifiedCount': unverifiedMap.length,
+          };
+        },
+        initialize: (directory) async {
+          final good = await _wav(directory, 'good.wav', seconds: 2);
+          final preview = await _wav(directory, 'preview.wav', seconds: 2);
+          final previewStat = await preview.stat();
+          await File('${directory.path}/dmusic_library.json').writeAsString(
+            jsonEncode({
+              'downloads': [
+                _song('g1', 'QQ音乐', duration: 2)
+                    .copyWith(localFilePath: good.path)
+                    .toJson(),
+                _song('p1', 'QQ音乐', duration: 180)
+                    .copyWith(
+                      localFilePath: preview.path,
+                      quality: 'WAV 无损',
+                      fileSizeBytes: previewStat.size,
+                    )
+                    .toJson(),
+              ],
+              'favorites': [],
+              'history': [],
+              'searchHistory': [],
+              'playlists': [],
+              'enabledSources': ['QQ音乐'],
+              'unverifiedFileFingerprints': {
+                preview.path:
+                    '${previewStat.size}:${previewStat.modified.millisecondsSinceEpoch}',
+              },
+            }),
+          );
+        },
+      );
+      expect(result['downloadsCount'], 2);
+      expect(result['savedDownloads'], 3);
+      expect(result['unverifiedCount'], 1);
+    },
+  );
+
+  test(
+    'updateDownloadsOrder persists custom order and never drops concurrent songs',
+    () async {
+      final result = await _inFreshDatabase(
+        (database, directory) async {
+          final current = List<Song>.from(database.downloads);
+          await database.updateDownloadsOrder([current[2], current[0]]);
+          final saved = jsonDecode(
+            await File('${directory.path}/dmusic_library.json').readAsString(),
+          ) as Map<String, dynamic>;
+          final savedIds = (saved['downloads'] as List)
+              .map((e) => (e as Map)['id'])
+              .toList();
+          return {
+            'memIds': database.downloads.map((s) => s.id).toList(),
+            'savedIds': savedIds,
+          };
+        },
+        initialize: (directory) async {
+          final f1 = await _wav(directory, 'a.wav', seconds: 2);
+          final f2 = await _wav(directory, 'b.wav', seconds: 2);
+          final f3 = await _wav(directory, 'c.wav', seconds: 2);
+          await File('${directory.path}/dmusic_library.json').writeAsString(
+            jsonEncode({
+              'downloads': [
+                _song('a', 'QQ音乐', duration: 2).copyWith(localFilePath: f1.path).toJson(),
+                _song('b', 'QQ音乐', duration: 2).copyWith(localFilePath: f2.path).toJson(),
+                _song('c', 'QQ音乐', duration: 2).copyWith(localFilePath: f3.path).toJson(),
+              ],
+              'favorites': [],
+              'history': [],
+              'searchHistory': [],
+              'playlists': [],
+              'enabledSources': ['QQ音乐'],
+            }),
+          );
+        },
+      );
+      expect(result['memIds'], ['c', 'a', 'b']);
+      expect(result['savedIds'], ['c', 'a', 'b']);
+    },
+  );
 }

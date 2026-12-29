@@ -358,7 +358,7 @@ void main() {
       expect(task.status, contains(switch (failure) {
         'timeout' => '超时',
         'http' => 'HTTP 503',
-        _ => '实际128k',
+        _ => '实际返回128k',
       }));
       expect(task.status, isNot(contains('版权')));
       expect(task.savedPath, isNull);

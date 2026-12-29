@@ -71,8 +71,8 @@ class RealAudioInfo {
             isLossless &&
             (bitsPerSample > 16 || sampleRate > 48000);
       case '320k':
-        return (format == 'MP3' && bitrateKbps >= 240) ||
-            (format == 'M4A' && bitrateKbps >= 180) ||
+        return (format == 'MP3' && bitrateKbps >= 300) ||
+            (format == 'M4A' && bitrateKbps >= 300) ||
             (format == 'MP3' && bitrateKbps == 0 && fileSizeBytes >= 3 * 1024 * 1024);
       case '128k':
         return (format == 'MP3' && bitrateKbps >= 96) ||
@@ -87,6 +87,14 @@ class RealAudioInfo {
     if (durationSeconds <= 0 || expectedSeconds <= 0) return true;
     return (durationSeconds - expectedSeconds).abs() <= 25;
   }
+
+  /// 已有本地文件恢复时的完整曲目兜底：实测有效纯音频、时长 >= 120 秒且体积 >= 3MB，
+  /// 绝不放行 30-60 秒试听片段，但避免因音源版本差异导致完整本地歌曲被误判拦截。
+  bool get isCompleteLocalTrack =>
+      isValid &&
+      !hasVideo &&
+      durationSeconds >= 120 &&
+      fileSizeBytes >= 3 * 1024 * 1024;
 }
 
 /// Uses format metadata and MPEG frames, never filename/catalog size guesses.
@@ -175,68 +183,30 @@ class AudioInspector {
         }
         return _mp4(metadata, size, mediaSize: mediaSize);
       }
-      final offset = _id3End(bytes);
-      if (offset < 0 || offset > size) return _unknown(size);
-      if (offset > 0) {
+      var offset = 0;
+      for (var pass = 0; pass < 4; pass++) {
+        final step = _id3End(bytes);
+        if (step < 0 || offset + step > size) return _unknown(size);
+        if (step == 0) break;
+        offset += step;
         await reader.setPosition(offset);
         bytes = await reader.read(_prefixLimit);
       }
       if (_text(bytes, 0, 4) == 'fLaC') {
-        final flacInfo = await _readFlac(reader, bytes, size, offset);
-        if (flacInfo.isValid || strict) return flacInfo;
-        if (isQuickValidAudioFile(file, minBytes: 65536)) {
-          return RealAudioInfo(
-            format: 'FLAC',
-            qualityLabel: 'FLAC (未完整校验)',
-            isLossless: true,
-            fileSizeBytes: size,
-            bitrateKbps: 0,
-            realExtension: 'flac',
-            isValid: true,
-          );
-        }
-        return flacInfo;
+        return await _readFlac(reader, bytes, size, offset);
       }
       var audioSize = size;
       if (size >= 128) {
         await reader.setPosition(size - 128);
         if (_text(await reader.read(3), 0, 3) == 'TAG') audioSize -= 128;
       }
-      final info = _inspect(
+      return _inspect(
         bytes,
         size,
         audioOffset: offset,
         audioSize: audioSize,
       );
-      if (info.isValid || strict) return info;
-
-      // 仅用于历史本地文件恢复容错，新下载(strict)绝不假冒有效
-      if (isQuickValidAudioFile(file, minBytes: 65536)) {
-        final ext = file.path.split('.').last.toLowerCase();
-        return RealAudioInfo(
-          format: ext.toUpperCase(),
-          qualityLabel: ext == 'flac' ? 'FLAC (结构异常)' : (ext == 'mp3' ? 'MP3 (码率未知)' : ext.toUpperCase()),
-          isLossless: ext == 'flac' || ext == 'wav',
-          fileSizeBytes: size,
-          bitrateKbps: 0,
-          realExtension: ext,
-          isValid: true,
-        );
-      }
-      return info;
     } catch (_) {
-      if (!strict && isQuickValidAudioFile(file, minBytes: 65536)) {
-        final ext = file.path.split('.').last.toLowerCase();
-        return RealAudioInfo(
-          format: ext.toUpperCase(),
-          qualityLabel: ext == 'flac' ? 'FLAC (结构异常)' : (ext == 'mp3' ? 'MP3 (码率未知)' : ext.toUpperCase()),
-          isLossless: ext == 'flac' || ext == 'wav',
-          fileSizeBytes: size,
-          bitrateKbps: 0,
-          realExtension: ext,
-          isValid: true,
-        );
-      }
       return _unknown(size);
     } finally {
       await reader?.close();
@@ -407,14 +377,15 @@ class AudioInspector {
     compact[4] = 0x80;
     final info = _flac(compact, size);
     if (!info.isValid) return info;
+    final declared = _uint(prefix, 18, 8) & 0xfffffffff;
     final samples = await _flacSamples(
       reader,
       position,
       size,
       info,
       _uint(prefix, 10, 2),
+      declared: declared,
     );
-    final declared = _uint(prefix, 18, 8) & 0xfffffffff;
     if (samples <= 0 || (declared > 0 && samples != declared)) {
       return _unknown(size);
     }
@@ -444,11 +415,13 @@ class AudioInspector {
     int start,
     int size,
     RealAudioInfo info,
-    int maxBlock,
-  ) async {
+    int maxBlock, {
+    int declared = 0,
+  }) async {
     await reader.setPosition(start);
     var pending = <int>[], consumed = start, crc = 0;
     var samples = 0, frames = 0, frameStart = start;
+    var matchedDeclaredEnd = 0;
     _FlacHeader? current;
     // A frame header is at most 16 bytes. Carry it across read boundaries;
     // audio payload is scanned once with bounded memory, never decoded to PCM.
@@ -482,14 +455,26 @@ class AudioInspector {
           }
         }
         crc = ((crc << 8) ^ _flacCrc16[((crc >> 8) ^ bytes[p]) & 255]) & 0xffff;
+        if (crc == 0 &&
+            declared > 0 &&
+            current != null &&
+            samples + current.samples == declared &&
+            position + 1 - frameStart >= current.length + 4) {
+          matchedDeclaredEnd = position + 1;
+        }
       }
       consumed += limit;
       pending = bytes.sublist(limit);
     }
-    if (current == null || crc != 0 || size - frameStart < current.length + 4) {
-      return -1;
+    if (current != null && crc == 0 && size - frameStart >= current.length + 4) {
+      return samples + current.samples;
     }
-    return samples + current.samples;
+    // 部分音乐平台会在完整 FLAC 末帧之后附加 <= 256 字节尾标/水印；
+    // 仅当此前已精确通过全部帧 CRC 且总采样数完全等于 STREAMINFO 声明值时才放行。
+    if (matchedDeclaredEnd > 0 && size - matchedDeclaredEnd <= 256) {
+      return declared;
+    }
+    return -1;
   }
 
   static _FlacHeader? _flacHeader(
@@ -663,7 +648,7 @@ class AudioInspector {
         !_mpegEnds(bytes.sublist(0, audioSize - audioOffset))) {
       return _unknown(size);
     }
-    for (var start = 0; start < 4096 && start + 4 < bytes.length; start++) {
+    for (var start = 0; start < 65536 && start + 4 < bytes.length; start++) {
       final first = _MpegFrame.read(bytes, start);
       if (first == null || start + first.length * 2 > audioSize - audioOffset) {
         continue;
@@ -712,11 +697,15 @@ class AudioInspector {
         declaredFrames = _uint(bytes, start + 50, 4);
       }
       final available = audioSize - audioOffset - start;
-      if (declaredBytes > available) return _unknown(size);
+      // 部分编码器（如 LAME/QQ音乐）在 Xing/Info 头中统计的字节数会包含 128 字节 ID3v1 尾部或少量帧对齐填充；
+      // 仅对正常体量文件（>=64KB）放宽小范围容差，避免误放行真实截断文件。
+      final declaredTolerance = available >= 65536 ? 4096 : 128;
+      if (declaredBytes > available + declaredTolerance) return _unknown(size);
+      final effectiveBytes = declaredBytes > available ? available : declaredBytes;
       if (declaredFrames > 0) {
         duration = declaredFrames * first.samples / first.rate;
-        bitrate = declaredBytes > 0
-            ? (declaredBytes * 8 / duration / 1000).round()
+        bitrate = effectiveBytes > 0
+            ? (effectiveBytes * 8 / duration / 1000).round()
             : 0;
       } else if (!variable) {
         duration = (available / first.length) * first.samples / first.rate;
@@ -887,7 +876,7 @@ class AudioInspector {
       video ? 'mp4' : 'm4a',
       size,
       label: video
-          ? 'MP4 视频容器'
+          ? (bitrate > 0 ? 'MP4 · AAC ${bitrate}k' : 'MP4 音频')
           : lossless
           ? 'ALAC 无损'
           : bitrate > 0

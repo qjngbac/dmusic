@@ -10,6 +10,8 @@ import 'database_service.dart';
 import 'audio_inspector.dart';
 import 'playback_cache_service.dart';
 
+enum DownloadFailureKind { none, network, interrupted, preview, quality, local, other }
+
 class DownloadTask {
   Song song;
   double progress;
@@ -30,6 +32,49 @@ class DownloadTask {
     this.targetQuality = '',
     DateTime? createTime,
   }) : createTime = createTime ?? DateTime.now();
+
+  DownloadFailureKind get failureKind {
+    final s = status;
+    if (s.contains('本地文件') || s.contains('本地校验') || s.contains('已有文件') || s.contains('文件保存失败')) return DownloadFailureKind.local;
+    if (s.contains('试听') || s.contains('版权') || s.contains('受限') || s.contains('限制')) return DownloadFailureKind.preview;
+    if (s.contains('失败') && (s.contains('网络') || s.contains('超时') || s.contains('连接中断'))) return DownloadFailureKind.network;
+    if (s.contains('未完成') || s.contains('暂停') || s.contains('中断')) return DownloadFailureKind.interrupted;
+    if (s.contains('音质') || s.contains('规格') || s.contains('320k音源')) return DownloadFailureKind.quality;
+    if (s.contains('失败') || s.contains('失效')) return DownloadFailureKind.other;
+    return DownloadFailureKind.none;
+  }
+
+  bool get canResumeSafely => failureKind == DownloadFailureKind.network || failureKind == DownloadFailureKind.interrupted;
+
+  /// 是否处于真正活跃的队列/下载执行态（避免失败文案中的“请稍后重试”误命中防重入拦截）
+  bool get isActive =>
+      status == '等待中' ||
+      status == '下载中' ||
+      status.startsWith('解析链接') ||
+      status.startsWith('切换全网备选源重试');
+
+  /// 是否为本地文件校验或缺失问题
+  bool get isLocalIssue =>
+      status.contains('本地校验') ||
+      status.contains('本地文件') ||
+      status.contains('已有文件');
+
+  /// 统一的失败/受限口径（筛选、计数、清理共用）
+  bool get isFailed =>
+      isLocalIssue ||
+      status.contains('失败') ||
+      status.contains('失效') ||
+      status.contains('限制') ||
+      status.contains('受限') ||
+      status.contains('版权') ||
+      status.contains('试听');
+
+  /// 是否为上次退出中断或手动暂停（排除含“中断”二字的网络失败文案）
+  bool get isInterrupted =>
+      !isFailed &&
+      (status.contains('未完成') ||
+          status.contains('暂停') ||
+          status.contains('中断'));
 
   /// 优先获取物理文件真实大小，未下载完成时明确标明为预估
   String get displaySizeStr {
@@ -94,6 +139,7 @@ class DownloadService {
   Stream<List<DownloadTask>> get tasksStream => _tasksController.stream;
 
   bool _initialized = false;
+  Future<void>? _initFuture;
   bool _hasLoadFailure = false;
   bool _loadedFromBackup = false;
   File? _tasksFile;
@@ -113,31 +159,94 @@ class DownloadService {
       task.status.startsWith('本地文件') ||
       (task.savedPath != null && task.status.contains('失败'));
 
-  Future<void> _restoreSavedTask(DownloadTask task) async {
+  Future<void> _restoreSavedTask(
+    DownloadTask task, {
+    Map<String, Song> dbByPath = const {},
+    Map<String, List<String>> dbPathsByKey = const {},
+  }) async {
     final paths = <String>{
       if (task.savedPath?.isNotEmpty == true) task.savedPath!,
       if (task.song.localFilePath?.isNotEmpty == true) task.song.localFilePath!,
-      for (final song in DatabaseService().downloads)
-        if (song.key == task.song.key && song.localFilePath?.isNotEmpty == true)
-          song.localFilePath!,
+      ...?dbPathsByKey[task.song.key],
     };
+    String? localFailure;
     for (final path in paths) {
       try {
         final file = File(path);
-        if (AudioInspector.isQuickValidAudioFile(file)) {
-          final len = file.lengthSync();
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.notFound) continue;
+        if (task.status == '已完成') {
+          final dbSong = dbByPath[path];
+          if (dbSong != null &&
+              dbSong.fileSizeBytes > 0 &&
+              dbSong.fileSizeBytes == stat.size) {
+            task.savedPath = path;
+            task.song = task.song.copyWith(
+              localFilePath: path,
+              quality: dbSong.quality,
+              isLossless: dbSong.isLossless,
+              durationSeconds: dbSong.durationSeconds,
+              fileSizeBytes: dbSong.fileSizeBytes,
+              size: dbSong.size,
+            );
+            task.status = '已完成';
+            task.progress = 1.0;
+            task.speed = '';
+            return;
+          }
+          if (task.song.fileSizeBytes > 0 &&
+              task.song.fileSizeBytes == stat.size &&
+              task.song.durationSeconds > 0 &&
+              task.song.quality.isNotEmpty &&
+              AudioInspector.isQuickValidAudioFile(file)) {
+            task.savedPath = path;
+            task.song = task.song.copyWith(localFilePath: path);
+            task.status = '已完成';
+            task.progress = 1.0;
+            task.speed = '';
+            return;
+          }
+        }
+        final info = await AudioInspector.inspect(
+          file,
+          durationSeconds: task.song.durationSeconds,
+        );
+        if (info.isValid &&
+            (info.matchesDuration(task.song.durationSeconds) ||
+                info.isCompleteLocalTrack)) {
           task.savedPath = path;
           task.song = task.song.copyWith(
             localFilePath: path,
-            fileSizeBytes: len,
-            size: '${(len / (1024 * 1024)).toStringAsFixed(1)}MB',
+            quality: Song.cleanQuality(
+              info.qualityLabel.isNotEmpty ? info.qualityLabel : task.song.quality,
+            ),
+            isLossless: info.isLossless,
+            durationSeconds: info.durationSeconds > 0
+                ? info.durationSeconds
+                : task.song.durationSeconds,
+            fileSizeBytes: info.fileSizeBytes,
+            size: info.fileSizeBytes > 0 ? info.sizeMb : task.song.size,
           );
           task.status = '已完成';
           task.progress = 1.0;
           task.speed = '';
           return;
         }
+        if (!info.isValid) {
+          localFailure = '本地校验失败：无法识别音频格式或文件已损坏 (点击恢复)';
+        } else if (task.song.durationSeconds > 0 &&
+            info.durationSeconds > task.song.durationSeconds + 25) {
+          localFailure = '本地校验失败：音频时长与曲目信息偏差较大 (点击恢复)';
+        } else {
+          localFailure = '本地校验失败：音频时长不符，疑似试听片段 (点击恢复)';
+        }
       } catch (_) {}
+    }
+    if (localFailure != null) {
+      task.status = localFailure;
+      task.progress = 0;
+      task.speed = '';
+      return;
     }
     if (task.status == '已完成' ||
         task.status.contains('本地校验失败') ||
@@ -149,7 +258,14 @@ class DownloadService {
   }
 
   /// 初始化并从磁盘恢复已有下载任务
-  Future<void> init() async {
+  Future<void> init() {
+    if (_initialized) return Future<void>.value();
+    return _initFuture ??= _initInternal().whenComplete(() {
+      _initFuture = null;
+    });
+  }
+
+  Future<void> _initInternal() async {
     if (_initialized) return;
     try {
       final appDir = await getApplicationDocumentsDirectory();
@@ -187,12 +303,25 @@ class DownloadService {
       }
 
       if (list != null) {
+        final dbByPath = <String, Song>{};
+        final dbPathsByKey = <String, List<String>>{};
+        for (final s in DatabaseService().downloads) {
+          final p = s.localFilePath;
+          if (p != null && p.isNotEmpty) {
+            dbByPath[p] = s;
+            (dbPathsByKey[s.key] ??= <String>[]).add(p);
+          }
+        }
         _tasks.clear();
+        final seenTaskKeys = <String>{};
+        final toRestore = <DownloadTask>[];
         for (final item in list) {
           try {
             final task = DownloadTask.fromJson(item as Map<String, dynamic>);
+            if (!seenTaskKeys.add(task.song.key)) continue;
+            task.speed = '';
             if (_hasSavedLocalResult(task)) {
-              await _restoreSavedTask(task);
+              toRestore.add(task);
               _tasks.add(task);
             } else if (!task.status.contains('失败') &&
                        !task.status.contains('受限') &&
@@ -205,14 +334,23 @@ class DownloadService {
                         task.status.contains('重试'))) {
               // 应用退出时处于下载中或未完成的任务，恢复为“未完成”提示
               task.status = '未完成 (点击恢复)';
-              task.speed = '';
               _tasks.add(task);
             } else {
               // 失败/受限/已取消等保留原有状态
-              task.speed = '';
               _tasks.add(task);
             }
           } catch (_) {}
+        }
+        // 先立即通知 UI 渲染已有任务列表，避免打开下载管理时闪现几秒“暂无下载队列任务”
+        if (_tasks.isNotEmpty) {
+          _notify();
+        }
+        for (final task in toRestore) {
+          await _restoreSavedTask(
+            task,
+            dbByPath: dbByPath,
+            dbPathsByKey: dbPathsByKey,
+          );
         }
       }
 
@@ -344,11 +482,32 @@ class DownloadService {
     }
   }
 
+  /// Retrying connectivity issues must not retry restrictions or change a tier.
+  void resumeNetworkFailures() {
+    for (final task in _tasks.where((task) => task.canResumeSafely).toList()) {
+      resumeTask(task);
+    }
+  }
+
+  Future<({Song song, String quality, RealAudioInfo info})?> findLowerQuality(DownloadTask task) async {
+    final target = task.targetQuality.isNotEmpty ? task.targetQuality : (task.preferLossless ? 'flac' : '320k');
+    final tiers = target == 'flac' ? ['320k', '128k'] : (target == '320k' ? ['128k'] : <String>[]);
+    for (final quality in tiers) {
+      final song = task.song.copyWith(audioUrl: null, audioUrlTimestamp: null,
+          audioUrlQuality: null, audioUrlSource: null);
+      final url = await MusicApi.resolveAudioUrl(song, targetQuality: quality, preferLossless: false, forceRefresh: true);
+      final info = url == null ? null : MusicApi.verifiedAudioInfoFor(url);
+      if (info != null && info.matchesQuality(quality)) return (song: song, quality: quality, info: info);
+    }
+    return null;
+  }
+
   bool _isCurrent(DownloadTask task, int runId) =>
       _runIds[task.song.key] == runId && _tasks.contains(task);
 
   Future<bool> _acquireSlot(DownloadTask task, int runId) {
-    if (_activeDownloads < 3) {
+    final maxConcurrent = DatabaseService().appSettings.downloadConcurrency.clamp(1, 3);
+    if (_activeDownloads < maxConcurrent) {
       _activeDownloads++;
       return Future.value(true);
     }
@@ -401,8 +560,9 @@ class DownloadService {
     if (!{'flac', '320k', '128k'}.contains(quality)) {
       throw ArgumentError.value(quality, 'targetQuality', '不支持的下载档位');
     }
-    if (_tasks.any((t) => t.song.key == originalSong.key &&
-        (t.status == '等待中' || t.status == '下载中' || t.status.contains('解析') || t.status.contains('重试')))) { return; }
+    if (_tasks.any((t) => t.song.key == originalSong.key && t.isActive)) {
+      return;
+    }
     final songQualityLabel = quality == 'flac' ? 'FLAC 无损' : (quality == '320k' ? '320k 极高' : '128k 标准');
     final songIsLossless = quality == 'flac';
     final song = originalSong.copyWith(
@@ -411,11 +571,15 @@ class DownloadService {
         audioUrl: null, audioUrlTimestamp: null,
         audioUrlQuality: null, audioUrlSource: null, localFilePath: null, lrcPath: null,
         fileSizeBytes: 0, size: '');
-    _tasks.removeWhere((t) => t.song.key == song.key);
+    final existingIndex = _tasks.indexWhere((t) => t.song.key == song.key);
     final task = DownloadTask(song: song, preferLossless: quality == 'flac', targetQuality: quality);
     final runId = (_runIds[song.key] ?? 0) + 1;
     _runIds[song.key] = runId;
-    _tasks.insert(0, task);
+    if (existingIndex >= 0) {
+      _tasks[existingIndex] = task;
+    } else {
+      _tasks.insert(0, task);
+    }
     _notify();
     _saveTasks(immediate: true);
     File? partial;
@@ -503,6 +667,7 @@ class DownloadService {
         if (info != null) {
           if (!_isCurrent(task, runId)) return;
           String? lrcPath;
+          if (DatabaseService().appSettings.autoSaveLyricsOnDownload) {
           try {
             final text = await MusicApi.fetchLyric(song);
             if (!_isCurrent(task, runId)) return;
@@ -513,6 +678,7 @@ class DownloadService {
               lrcPath = file.path;
             }
           } catch (_) {}
+          }
           if (!_isCurrent(task, runId)) return;
           final finalFile = await partial.rename('$basePath.${info.realExtension}');
           partial = null;
@@ -658,9 +824,9 @@ class DownloadService {
     _saveTasks(immediate: true);
   }
 
-  /// 一键清理所有受限、失效与失败的任务
+  /// 一键清理所有受限、失效与失败的任务（与 UI 筛选口径完全一致）
   void clearFailed() {
-    _tasks.removeWhere((t) => t.status.contains('失败') || t.status.contains('失效') || t.status.contains('限制') || t.status.contains('版权') || t.status.contains('本地文件'));
+    _tasks.removeWhere((t) => t.isFailed);
     _notify();
     _saveTasks(immediate: true);
   }

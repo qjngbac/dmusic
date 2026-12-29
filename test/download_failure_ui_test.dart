@@ -116,6 +116,15 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('missing source still offers a retry at the original tier', (
+    tester,
+  ) async {
+    await showTask(tester, '下载失败：未找到320k音源 (可换源或选无损FLAC) (点击换源)');
+    expect(find.text('按原音质重试'), findsOneWidget);
+    expect(find.text('查看可用音质'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('local issue explains recovery choices before any download', (
     tester,
   ) async {
@@ -171,7 +180,15 @@ void main() {
     ) async {
       await showTask(tester, reason);
       expect(find.text(reason), findsOneWidget);
-      expect(find.textContaining('全网换源'), findsOneWidget);
+      final expectedAction = reason.startsWith('本地校验')
+          ? '检查本地文件'
+          : reason.startsWith('版权')
+              ? '找完整版'
+              : '全网换源';
+      expect(find.text(expectedAction), findsOneWidget);
+      if (reason.contains('超时')) {
+        expect(find.text('重试下载'), findsOneWidget);
+      }
       if (!reason.contains('版权')) {
         expect(find.textContaining('版权'), findsNothing);
       }

@@ -58,17 +58,36 @@
         android:orientation="vertical"
         android:gravity="center_vertical">
 
-        <!-- 第一行：歌名与歌手 -->
-        <TextView
-            android:id="@+id/widget_song_name"
+        <!-- 第一行：歌名 + 右上角时长（保持原字号） -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="DMusic 发烧播放器"
-            android:textColor="#FFFFFFFF"
-            android:textSize="14.5sp"
-            android:textStyle="bold"
-            android:maxLines="1"
-            android:ellipsize="end" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/widget_song_name"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="DMusic 发烧播放器"
+                android:textColor="#FFFFFFFF"
+                android:textSize="14.5sp"
+                android:textStyle="bold"
+                android:maxLines="1"
+                android:ellipsize="end" />
+
+            <TextView
+                android:id="@+id/widget_duration_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text=""
+                android:textColor="#A5B4FC"
+                android:textSize="10.5sp"
+                android:maxLines="1"
+                android:visibility="gone" />
+        </LinearLayout>
 
         <TextView
             android:id="@+id/widget_artist_name"

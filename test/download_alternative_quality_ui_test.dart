@@ -93,24 +93,30 @@ void main() {
           );
         },
         () => MockClient((request) async {
-          if (request.url.path.contains('search_for_qq_cp')) {
+          if (request.url.host == 'u.y.qq.com') {
             return http.Response(
               jsonEncode({
-                'data': {
-                  'song': {
-                    'list': [
-                      {
-                        'songmid': 'candidate-$quality',
-                        'songname': 'Candidate $quality',
-                        'singer': [
-                          {'name': 'Artist'},
-                        ],
-                        'interval': 180,
-                        // Deliberately advertise the opposite tier to the original task.
-                        if (quality == '128k') 'sizeflac': 20000000,
-                        if (quality == 'flac') 'size320': 7000000,
-                      },
-                    ],
+                'code': 0,
+                'req': {
+                  'code': 0,
+                  'data': {
+                    'body': {
+                      'item_song': [
+                        {
+                          'mid': 'candidate-$quality',
+                          'name': 'Original $quality',
+                          'singer': [
+                            {'name': 'Artist'},
+                          ],
+                          'interval': 180,
+                          'file': {
+                            // Deliberately advertise the opposite tier to the original task.
+                            if (quality == '128k') 'size_flac': 20000000,
+                            if (quality == 'flac') 'size_320mp3': 7000000,
+                          },
+                        },
+                      ],
+                    },
                   },
                 },
               }),

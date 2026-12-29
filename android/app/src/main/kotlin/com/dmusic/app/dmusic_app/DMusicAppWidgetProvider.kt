@@ -58,6 +58,7 @@ class DMusicAppWidgetProvider : AppWidgetProvider() {
         const val KEY_TITLE = "title"
         const val KEY_ARTIST = "artist"
         const val KEY_PROGRESS = "progress"
+        const val KEY_DURATION = "duration"
         const val KEY_IS_PLAYING = "is_playing"
         const val KEY_IS_FAVORITE = "is_favorite"
         const val KEY_PLAY_MODE = "play_mode"
@@ -123,6 +124,7 @@ class DMusicAppWidgetProvider : AppWidgetProvider() {
             title: String? = null,
             artist: String? = null,
             progress: String? = null,
+            duration: String? = null,
             isPlaying: Boolean? = null,
             isFavorite: Boolean? = null,
             playMode: String? = null,
@@ -138,6 +140,7 @@ class DMusicAppWidgetProvider : AppWidgetProvider() {
             title?.let { editor.putString(KEY_TITLE, it) }
             artist?.let { editor.putString(KEY_ARTIST, it) }
             progress?.let { editor.putString(KEY_PROGRESS, it) }
+            duration?.let { editor.putString(KEY_DURATION, it) }
             isPlaying?.let { DMusicWidgetPlaybackState.record(editor, it) }
             isFavorite?.let { editor.putBoolean(KEY_IS_FAVORITE, it) }
             playMode?.let { editor.putString(KEY_PLAY_MODE, it) }
@@ -190,7 +193,8 @@ class DMusicAppWidgetProvider : AppWidgetProvider() {
         fun buildViews(context: Context, views: RemoteViews, prefs: SharedPreferences) {
             val title = prefs.getString(KEY_TITLE, "DMusic 发烧播放器") ?: "DMusic 发烧播放器"
             val artist = prefs.getString(KEY_ARTIST, "点击开启好音乐") ?: "点击开启好音乐"
-            val progress = prefs.getString(KEY_PROGRESS, "00:00 / 00:00") ?: "00:00 / 00:00"
+            val progress = prefs.getString(KEY_PROGRESS, "点击开启好音乐") ?: "点击开启好音乐"
+            val duration = prefs.getString(KEY_DURATION, "") ?: ""
             val isPlaying = DMusicWidgetPlaybackState.isPlaying(prefs)
             val isFavorite = prefs.getBoolean(KEY_IS_FAVORITE, false)
             val playMode = prefs.getString(KEY_PLAY_MODE, "listLoop") ?: "listLoop"
@@ -200,6 +204,8 @@ class DMusicAppWidgetProvider : AppWidgetProvider() {
             views.setTextViewText(R.id.widget_song_name, title)
             views.setTextViewText(R.id.widget_artist_name, artist)
             views.setTextViewText(R.id.widget_progress_text, progress)
+            views.setTextViewText(R.id.widget_duration_text, duration)
+            views.setViewVisibility(R.id.widget_duration_text, if (duration.isNotEmpty()) View.VISIBLE else View.GONE)
             views.setTextViewText(R.id.widget_quality_badge, quality)
 
             views.setImageViewResource(R.id.widget_btn_play_pause, R.drawable.ic_widget_play)

@@ -16,6 +16,7 @@
 android/.gradle/
 android/.kotlin/
 android/local.properties
+android/key.properties
 android/app/build/
 android/app/debug/
 android/app/profile/
@@ -49,7 +50,6 @@ dmusic_android.md
 
 # --- Local-only documentation and native tests ---
 /docs/
-/CHANGELOG.md
 /android/app/src/test/
 /packages/dmusic_runtime_bridge/android/src/test/
 

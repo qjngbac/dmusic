@@ -7,7 +7,9 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'player_service.dart';
 import 'database_service.dart';
+import '../models/lyric.dart';
 import '../models/song.dart';
+import 'fallback_cover_service.dart';
 
 class WidgetService {
   static final WidgetService _instance = WidgetService._internal();
@@ -20,6 +22,7 @@ class WidgetService {
   String? _lastCoverUrl;
   String? _cachedCoverPath;
   int _syncGeneration = 0;
+  String _lastPublishedLyricLine = '';
   bool _exiting = false;
   Future<void>? _exitPreparation;
   Future<void>? _initialization;
@@ -127,6 +130,21 @@ class WidgetService {
     DatabaseService().favoritesStream.listen((_) {
       _syncWidget();
     });
+    PlayerService().lyricsStream.listen((_) {
+      _lastPublishedLyricLine = '';
+      _syncWidget();
+    });
+    PlayerService().positionStream.listen((pos) {
+      final player = PlayerService();
+      if (!player.isPlaying) return;
+      final current = player.currentSong;
+      if (current == null) return;
+      final nextLine = _resolveWidgetLyricLine(current, player, position: pos);
+      if (nextLine != _lastPublishedLyricLine) {
+        _lastPublishedLyricLine = nextLine;
+        _syncWidget(song: current);
+      }
+    });
 
     await _syncWidget();
     await _checkPendingAction();
@@ -193,8 +211,11 @@ class WidgetService {
     }
   }
 
-  Future<String?> _resolveCoverPath(String coverUrl) async {
-    if (coverUrl.isEmpty) return null;
+  Future<String?> _resolveCoverPath(Song song) async {
+    final coverUrl = song.coverUrl.trim();
+    if (coverUrl.isEmpty) {
+      return FallbackCoverService.ensureCachedFilePath(song);
+    }
     if (_lastCoverUrl == coverUrl && _cachedCoverPath != null) {
       if (File(_cachedCoverPath!).existsSync()) {
         return _cachedCoverPath;
@@ -221,7 +242,7 @@ class WidgetService {
         return file.path;
       }
     } catch (_) {}
-    return null;
+    return FallbackCoverService.ensureCachedFilePath(song);
   }
 
   String _formatDuration(int totalSeconds) {
@@ -243,7 +264,8 @@ class WidgetService {
           'generation': _sessionGeneration,
           'title': 'DMusic 发烧播放器',
           'artist': '点击开启好音乐',
-          'progress': '00:00 / 00:00',
+          'progress': '点击开启好音乐',
+          'duration': '',
           'isPlaying': false,
           'isFavorite': false,
           'playMode': 'listLoop',
@@ -258,7 +280,7 @@ class WidgetService {
       // 封面请求不能阻塞媒体状态/焦点同步。
       await _channel.invokeMethod('updateWidget', _widgetPayload(currentSong));
       if (generation != _syncGeneration) return;
-      final coverPath = await _resolveCoverPath(currentSong.coverUrl);
+      final coverPath = await _resolveCoverPath(currentSong);
       if (generation != _syncGeneration || coverPath == null) return;
       // 封面加载期间进度仍在变化，发送时重新读取实际播放状态和进度。
       await _channel.invokeMethod(
@@ -279,11 +301,9 @@ class WidgetService {
     final positionMs = player.currentPosition.inMilliseconds;
 
     final durSec = durationMs > 0 ? (durationMs ~/ 1000) : dur;
-    final durStr = _formatDuration(durSec);
-    String progressStr = durStr;
-    if (durSec > 0) {
-      progressStr = 'DMusic 发烧级解码 · $durStr';
-    }
+    final durStr = durSec > 0 ? _formatDuration(durSec) : '';
+    final progressStr = _resolveWidgetLyricLine(currentSong, player);
+    _lastPublishedLyricLine = progressStr;
 
     // 判断收藏状态
     final isFav = DatabaseService().isFavorite(currentSong);
@@ -298,27 +318,82 @@ class WidgetService {
       modeStr = 'sequentialPlaylists';
     }
 
-    // 音质规格徽章
-    String quality = currentSong.quality;
-    if (quality.isEmpty) {
-      quality = currentSong.isLossless ? 'FLAC 无损' : '320k 极高';
-    }
+    // 音质规格徽章（精简写法，保留在黑胶左上角）
+    String quality = _formatCompactQuality(currentSong.quality, isLossless: currentSong.isLossless);
 
     return {
       'generation': _sessionGeneration,
       'title': currentSong.name,
       'artist': '${currentSong.artist} · ${currentSong.source}',
       'progress': progressStr,
+      'duration': durStr,
       'isPlaying': player.isPlayingOrBuffering,
       'isFavorite': isFav,
       'playMode': modeStr,
       'quality': quality,
-      'coverPath': coverPath,
+      'coverPath': coverPath ?? (currentSong.coverUrl.trim().isEmpty ? FallbackCoverService.cachedFilePathSync(currentSong) : null),
       'positionMs': positionMs,
       'durationMs': durationMs,
     };
   }
 
+  String _resolveWidgetLyricLine(
+    Song currentSong,
+    PlayerService player, {
+    Duration? position,
+  }) {
+    final lyrics = player.currentLyrics;
+    if (lyrics.isNotEmpty) {
+      final pos = position ?? player.currentPosition;
+      final activeIdx = LyricParser.findActiveIndex(lyrics, pos);
+      final idx = activeIdx >= 0 ? activeIdx : 0;
+      final line = lyrics[idx].text.trim();
+      if (line.isNotEmpty) {
+        return '♪ $line';
+      }
+    }
+    final album = currentSong.album.trim();
+    if (album.isNotEmpty && album != currentSong.name.trim()) {
+      return album;
+    }
+    return '纯音乐 · 暂无歌词';
+  }
+
+  String _formatCompactQuality(String raw, {required bool isLossless}) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return isLossless ? 'FLAC' : '320k';
+    final compact = trimmed.replaceAll(RegExp(r'\s+'), '');
+    if (compact == '320k极高') return '320k';
+    if (compact == 'FLAC无损' || compact == '无损FLAC') return 'FLAC';
+    return trimmed;
+  }
+
+  Future<Map<String, bool>> getKeepAliveStatus() async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('getKeepAliveStatus');
+      return {
+        'notificationsEnabled': res?['notificationsEnabled'] == true,
+        'ignoringBatteryOptimizations': res?['ignoringBatteryOptimizations'] == true,
+      };
+    } catch (_) {
+      return {
+        'notificationsEnabled': true,
+        'ignoringBatteryOptimizations': true,
+      };
+    }
+  }
+
+  Future<void> openNotificationSettings() async {
+    try {
+      await _channel.invokeMethod('openNotificationSettings');
+    } catch (_) {}
+  }
+
+  Future<void> openBatteryOptimizationSettings() async {
+    try {
+      await _channel.invokeMethod('openBatteryOptimizationSettings');
+    } catch (_) {}
+  }
   /// 外部快捷触发小组件与后台播放服务同步
   void syncWidget({Song? song}) {
     _syncWidget(song: song);
@@ -336,7 +411,8 @@ class WidgetService {
           'generation': _sessionGeneration,
           'title': 'DMusic 发烧播放器',
           'artist': '点击开启好音乐',
-          'progress': '00:00 / 00:00',
+          'progress': '点击开启好音乐',
+          'duration': '',
           'isPlaying': false,
           'isFavorite': false,
           'playMode': 'listLoop',
